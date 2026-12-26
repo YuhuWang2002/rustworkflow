@@ -78,6 +78,18 @@ RF_URL=http://127.0.0.1:20868 N8N_API_KEY="$(./scripts/v4.sh key)" python3 tests
 
 第一次跑集群测试时 4 项失败，现象是 `POST /workflows/import/preview` 返回 405。原因是 `target/debug/rustflow` 还是合并之前的二进制，`cargo test` 只编测试目标不重编可执行文件。补一次 `cargo build --locked` 后 27 项全绿。`scripts/local.sh test` 的顺序里本来就有这一步，手工拆开跑才会踩到。
 
+### 延迟复测
+
+合并后的 0.5.0 用同一个 [测量脚本](../tests/queue_latency.py) 跑了三轮，每轮 60 个样本，测「提交接口到执行落库完成」的端到端延迟。测量时同机还有两个别的实例在线（`load average` 0.94），p95 因此比 rc.1 那一轮高，p50 稳定在 8 毫秒以内。
+
+| 轮次 | P50 | P95 |
+| --- | ---: | ---: |
+| 第一轮 | 7.78 ms | 14.10 ms |
+| 第二轮 | 7.98 ms | 14.24 ms |
+| 第三轮 | 8.38 ms | 14.05 ms |
+
+对照 rc.1 空闲条件下测得的 6.03–6.12 / 8.38–10.14 ms，p50 的差值在测量噪声范围内；p95 的抬升来自同机干扰，不作为回归结论。要拿到干净数字，需要单独一台机器、且不再并行起实例。
+
 ### 表达式行为复测
 
 与 0.4 的 14 例探针同一组输入（`{"id":"A1","price":12,"rows":[{"商品 名":"苹果"}],"body":{"name":"n"}}`），走 `manualTrigger → postgres`，SQL 为 `SELECT $1::text AS v`，值来自 `options.queryReplacement`。

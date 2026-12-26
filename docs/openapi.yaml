@@ -1,0 +1,1046 @@
+openapi: 3.0.3
+info:
+  title: RustFlow 工作流 API
+  version: 0.5.0
+  description: |
+    RustFlow 实现的 n8n 公共 API 子集，另含手动运行与集群状态接口。
+    为每个请求提供 X-N8N-API-KEY，或在 Authorization 中使用 Bearer 令牌。
+    列表接口返回 data 和 nextCursor。继续查询时保持过滤条件不变，
+    将 nextCursor 原样作为 cursor 传入，直到 nextCursor 为 null。
+    创建工作流、创建凭据、重试执行共用幂等键空间，成功响应保留 24 小时。
+    同键请求仍在处理中时返回 409，重复使用同一键提交不同请求时返回 422。
+    一般错误包含 message 字段。400 表示参数错误，401 表示凭证无效，
+    404 表示资源不存在，409 表示状态或名称冲突，503 表示数据库不可用。
+servers:
+  - url: http://127.0.0.1:20868/api/v1
+    description: 本地 master，远程部署时替换为实际入口
+  - url: /api/v1
+    description: 同源部署
+security:
+  - ApiKey: []
+  - Bearer: []
+tags:
+  - name: Workflows
+    description: 工作流和发布版本
+  - name: Executions
+    description: 异步运行和执行记录
+  - name: Credentials
+    description: 数据库凭据
+  - name: Cluster
+    description: Worker 和队列
+
+paths:
+  /workflows:
+    get:
+      tags: [Workflows]
+      operationId: listWorkflows
+      summary: 查询工作流
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Offset'
+        - $ref: '#/components/parameters/ExcludePin'
+        - {in: query, name: active, schema: {type: boolean}}
+        - {in: query, name: isArchived, schema: {type: boolean}}
+        - {in: query, name: name, description: 精确匹配名称, schema: {type: string}}
+        - in: query
+          name: sortBy
+          schema:
+            type: string
+            default: id
+            enum: [id, createdAt, updatedAt, name, active, isArchived, versionCounter, versionId, activeVersionId]
+        - {in: query, name: sortOrder, schema: {type: string, enum: [asc, desc], default: asc}}
+      responses:
+        '200':
+          description: 工作流分页
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkflowPage'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [Workflows]
+      operationId: createWorkflow
+      summary: 创建未发布的工作流
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody: {$ref: '#/components/requestBodies/Workflow'}
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /workflows/import/preview:
+    post:
+      tags: [Workflows]
+      operationId: previewWorkflowImport
+      summary: 只读换算 n8n 导出的工作流，不写库
+      description: 接受单个工作流、数组，或 data/workflows/items 包装，一次 1 到 100 个。剥离只读字段、升级旧版 Set 与 If、移除便签、脱敏凭据并执行图校验。响应中的凭据恒为 preview-only。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        '200':
+          description: 每个输入工作流的换算结果与错误、警告
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [workflow, errors, warnings]
+                      properties:
+                        workflow: {type: object, nullable: true}
+                        errors: {type: array, items: {type: string}}
+                        warnings: {type: array, items: {type: string}}
+        default: {$ref: '#/components/responses/Error'}
+
+  /workflows/{id}:
+    parameters:
+      - $ref: '#/components/parameters/WorkflowId'
+    get:
+      tags: [Workflows]
+      operationId: getWorkflow
+      summary: 读取最新工作流和当前发布版本
+      parameters:
+        - $ref: '#/components/parameters/ExcludePin'
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      tags: [Workflows]
+      operationId: updateWorkflow
+      summary: 替换工作流定义并保存新版本
+      parameters:
+        - in: query
+          name: publishIfActive
+          description: 已发布时是否同步发布新版本。传 false 可保留线上版本。
+          schema: {type: boolean, default: true}
+      requestBody: {$ref: '#/components/requestBodies/Workflow'}
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [Workflows]
+      operationId: deleteWorkflow
+      summary: 删除工作流并返回删除前的定义
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /workflows/{id}/activate:
+    post:
+      tags: [Workflows]
+      operationId: activateWorkflow
+      summary: 激活工作流并注册触发器
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+      requestBody: {$ref: '#/components/requestBodies/Publish'}
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        default: {$ref: '#/components/responses/Error'}
+  /workflows/{id}/publish:
+    post:
+      tags: [Workflows]
+      operationId: publishWorkflow
+      summary: 发布指定版本或最新版本，等价于 activate
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+      requestBody: {$ref: '#/components/requestBodies/Publish'}
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        default: {$ref: '#/components/responses/Error'}
+  /workflows/{id}/deactivate:
+    post:
+      tags: [Workflows]
+      operationId: deactivateWorkflow
+      summary: 停用工作流并注销触发器
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        default: {$ref: '#/components/responses/Error'}
+  /workflows/{id}/unpublish:
+    post:
+      tags: [Workflows]
+      operationId: unpublishWorkflow
+      summary: 取消发布，等价于 deactivate
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        default: {$ref: '#/components/responses/Error'}
+  /workflows/{id}/archive:
+    post:
+      tags: [Workflows]
+      operationId: archiveWorkflow
+      summary: 归档并取消发布
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        default: {$ref: '#/components/responses/Error'}
+  /workflows/{id}/unarchive:
+    post:
+      tags: [Workflows]
+      operationId: unarchiveWorkflow
+      summary: 取消归档，保持未发布状态
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+      responses:
+        '200': {$ref: '#/components/responses/Workflow'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /workflows/{id}/history:
+    get:
+      tags: [Workflows]
+      operationId: getWorkflowHistory
+      summary: 按创建时间倒序查询版本摘要
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: 版本分页
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VersionPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /workflows/{id}/versions/{version}:
+    get:
+      tags: [Workflows]
+      operationId: getWorkflowVersion
+      summary: 读取历史版本的完整定义
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+        - {name: version, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: 版本内容
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Snapshot'
+                  - $ref: '#/components/schemas/Version'
+        default: {$ref: '#/components/responses/Error'}
+
+  /workflows/{id}/{version}:
+    get:
+      tags: [Workflows]
+      operationId: getWorkflowVersionAlias
+      deprecated: true
+      summary: 读取历史版本的完整定义
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+        - {name: version, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: 版本内容
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Snapshot'
+                  - $ref: '#/components/schemas/Version'
+        default: {$ref: '#/components/responses/Error'}
+
+  /workflows/{id}/publication-status:
+    get:
+      tags: [Workflows]
+      operationId: getPublicationStatus
+      summary: 获取当前生效的版本及触发器状态
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+      responses:
+        '200':
+          description: 原子发布后的状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, versionId, liveVersionId, pendingVersionId, errorMessage, triggers]
+                properties:
+                  status: {type: string, enum: [published, not_published]}
+                  versionId: {type: string, nullable: true}
+                  liveVersionId: {type: string, nullable: true}
+                  pendingVersionId: {type: string, nullable: true}
+                  errorMessage: {type: string, nullable: true}
+                  triggers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        nodeId: {type: string}
+                        status: {type: string, enum: [activated]}
+                        errorMessage: {type: string, nullable: true}
+        default: {$ref: '#/components/responses/Error'}
+
+  /workflows/{id}/run:
+    post:
+      tags: [Executions]
+      operationId: runWorkflow
+      summary: 手动提交最新版本到队列（RustFlow 扩展）
+      description: |
+        无需先发布。提交成功只代表入队，用返回的 executionId 查询执行状态。
+        此操作按工作流 ID 独立去重，在执行记录仍保留时，同键、相同起点和相同输入返回原 executionId。
+      parameters:
+        - $ref: '#/components/parameters/WorkflowId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              description: input 和 items 至多选择一项。都省略时默认传入一个空对象。
+              not: {required: [input, items]}
+              properties:
+                startNode:
+                  type: string
+                  description: 已启用且没有入边的节点名称。默认优先选手动触发器。
+                input:
+                  oneOf:
+                    - {type: object}
+                    - {$ref: '#/components/schemas/InputItems'}
+                items: {$ref: '#/components/schemas/InputItems'}
+            example:
+              items:
+                - {event_id: A-101, message: 包裹已揽收}
+      responses:
+        '200':
+          description: 执行标识
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [executionId]
+                properties:
+                  executionId: {type: string, example: '42'}
+        '422': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /executions:
+    get:
+      tags: [Executions]
+      operationId: listExecutions
+      summary: 按执行 ID 倒序查询
+      description: 包含详情时，大结果可能提前结束当前页。请检查 nextCursor。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/IncludeData'
+        - $ref: '#/components/parameters/Redact'
+        - {name: workflowId, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/Status'}}
+        - {name: startedAfter, in: query, description: 开始时间严格晚于该时刻, schema: {type: string, format: date-time}}
+        - {name: startedBefore, in: query, description: 开始时间严格早于该时刻, schema: {type: string, format: date-time}}
+      responses:
+        '200':
+          description: 执行记录分页
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ExecutionPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /executions/stop:
+    post:
+      tags: [Executions]
+      operationId: stopManyExecutions
+      summary: 按状态和工作流批量停止。未传 workflowId 时作用于全部工作流
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: array
+                  minItems: 1
+                  items: {type: string, enum: [queued, running, waiting]}
+                workflowId: {type: string}
+                startedAfter: {type: string, format: date-time}
+                startedBefore: {type: string, format: date-time}
+      responses:
+        '200':
+          description: 已停止的执行数
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stopped]
+                properties:
+                  stopped: {type: integer}
+        default: {$ref: '#/components/responses/Error'}
+
+  /executions/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ExecutionId'
+    get:
+      tags: [Executions]
+      operationId: getExecution
+      summary: 读取执行状态和可选的节点输出
+      parameters:
+        - $ref: '#/components/parameters/IncludeData'
+        - $ref: '#/components/parameters/Redact'
+      responses:
+        '200': {$ref: '#/components/responses/Execution'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [Executions]
+      operationId: deleteExecution
+      summary: 删除已结束的执行记录
+      responses:
+        '200': {$ref: '#/components/responses/Execution'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /executions/{id}/stop:
+    post:
+      tags: [Executions]
+      operationId: stopExecution
+      summary: 取消等待中或运行中的执行
+      description: 已提交的 SQL 操作会保留。
+      parameters:
+        - $ref: '#/components/parameters/ExecutionId'
+      responses:
+        '200': {$ref: '#/components/responses/Execution'}
+        default: {$ref: '#/components/responses/Error'}
+  /executions/{id}/retry:
+    post:
+      tags: [Executions]
+      operationId: retryExecution
+      summary: 用原始输入重新入队
+      description: 仅允许 error、crashed 或 canceled 状态。返回新执行记录。
+      parameters:
+        - $ref: '#/components/parameters/ExecutionId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                loadWorkflow: {type: boolean, default: false, description: 使用最新工作流替代原执行快照}
+      responses:
+        '200': {$ref: '#/components/responses/Execution'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /credentials:
+    get:
+      tags: [Credentials]
+      operationId: listCredentials
+      summary: 查询凭据元数据
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: 凭据分页
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CredentialPage'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      tags: [Credentials]
+      operationId: createCredential
+      summary: 加密保存 PostgreSQL 或 MySQL 凭据
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CredentialCreate'}
+            example:
+              name: RustFlow Demo
+              type: postgres
+              data: {host: db.example.com, database: events, user: workflow, ssl: require}
+      responses:
+        '200': {$ref: '#/components/responses/Credential'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /credentials/schema/{kind}:
+    get:
+      tags: [Credentials]
+      operationId: getCredentialSchema
+      summary: 读取凭据 data 的 JSON Schema
+      parameters:
+        - {name: kind, in: path, required: true, schema: {type: string, enum: [postgres, mySql]}}
+      responses:
+        '200':
+          description: 数据库连接字段
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [type, required, properties]
+                properties:
+                  type: {type: string, enum: [object]}
+                  required: {type: array, items: {type: string}}
+                  properties: {type: object, additionalProperties: {type: object}}
+        default: {$ref: '#/components/responses/Error'}
+  /credentials/{id}:
+    parameters:
+      - $ref: '#/components/parameters/CredentialId'
+    get:
+      tags: [Credentials]
+      operationId: getCredential
+      summary: 读取凭据元数据
+      responses:
+        '200': {$ref: '#/components/responses/Credential'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      tags: [Credentials]
+      operationId: updateCredential
+      summary: 修改凭据基本信息或连接配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CredentialPatch'}
+      responses:
+        '200': {$ref: '#/components/responses/Credential'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [Credentials]
+      operationId: deleteCredential
+      summary: 删除凭据
+      responses:
+        '200': {$ref: '#/components/responses/Credential'}
+        default: {$ref: '#/components/responses/Error'}
+  /credentials/{id}/test:
+    post:
+      tags: [Credentials]
+      operationId: testCredential
+      summary: 从 master 连接目标数据库并执行 SELECT 1
+      parameters:
+        - $ref: '#/components/parameters/CredentialId'
+      responses:
+        '200':
+          description: 请检查 status，连接失败时也返回 HTTP 200。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message]
+                properties:
+                  status: {type: string, enum: [OK, Error]}
+                  message: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+
+  /node-types:
+    get:
+      tags: [Cluster]
+      operationId: listNodeTypes
+      summary: 获取节点目录及动态编辑器参数（RustFlow 扩展）
+      responses:
+        '200':
+          description: 当前版本注册的节点
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [type, title, version, trigger, defaults, properties, outputs]
+                      properties:
+                        type: {type: string}
+                        title: {type: string}
+                        caption: {type: string}
+                        description: {type: string}
+                        group: {type: string}
+                        version: {type: number}
+                        credential: {type: string, nullable: true}
+                        trigger: {type: boolean}
+                        defaults: {type: object}
+                        properties: {type: array, items: {type: object}}
+                        outputs: {type: array, items: {type: string}}
+        default: {$ref: '#/components/responses/Error'}
+  /cluster:
+    get:
+      tags: [Cluster]
+      operationId: getCluster
+      summary: 查看在线 worker 和队列计数（RustFlow 扩展）
+      responses:
+        '200':
+          description: 最近 10 秒内有心跳的 worker 和当前队列
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workers, queue, redis]
+                properties:
+                  mode: {type: string, enum: [regular, queue]}
+                  workers:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, concurrency, lastSeenAt, runners]
+                      properties:
+                        id: {type: string}
+                        concurrency: {type: integer}
+                        lastSeenAt: {type: string, format: date-time}
+                        runners:
+                          type: array
+                          items:
+                            type: object
+                            required: [id, capabilities, slots, busy]
+                            properties:
+                              id: {type: string}
+                              slots: {type: integer}
+                              busy: {type: integer}
+                              capabilities: {type: array, items: {type: string}}
+                  redis:
+                    type: object
+                    required: [online, backend]
+                    properties:
+                      online: {type: boolean}
+                      backend: {type: string, enum: [redis-streams, postgres]}
+                      stream: {type: string}
+                      group: {type: string}
+                      length: {type: integer}
+                      pending: {type: integer}
+                  queue:
+                    type: object
+                    required: [new, running, outbox]
+                    properties:
+                      outbox: {type: integer, format: int64}
+                      new: {type: integer, format: int64}
+                      running: {type: integer, format: int64}
+        default: {$ref: '#/components/responses/Error'}
+
+components:
+  securitySchemes:
+    ApiKey: {type: apiKey, in: header, name: X-N8N-API-KEY}
+    Bearer: {type: http, scheme: bearer}
+  parameters:
+    WorkflowId: {name: id, in: path, required: true, description: 工作流 ID, schema: {type: string}}
+    CredentialId: {name: id, in: path, required: true, description: 凭据 ID, schema: {type: string}}
+    ExecutionId: {name: id, in: path, required: true, description: 执行 ID, schema: {type: string, pattern: '^[0-9]+$'}}
+    Limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 250, default: 100}}
+    Offset: {name: offset, in: query, description: 仅在没有 cursor 时使用, schema: {type: integer, minimum: 0, default: 0}}
+    Cursor: {name: cursor, in: query, description: 上一页返回的 nextCursor, schema: {type: string}}
+    ExcludePin: {name: excludePinnedData, in: query, description: 省略 pinData, schema: {type: boolean, default: false}}
+    IncludeData: {name: includeData, in: query, description: 返回执行详情及工作流快照, schema: {type: boolean, default: false}}
+    Redact: {name: redactExecutionData, in: query, description: 省略执行详情，优先于 includeData, schema: {type: boolean, default: false}}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: 重发同一请求时复用此键。相同键对应不同内容时返回 422。
+      schema: {type: string, minLength: 1, maxLength: 128, pattern: '^[!-~]+$'}
+  requestBodies:
+    Workflow:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/WorkflowInput'}
+          example:
+            name: 读取事件
+            nodes:
+              - name: Start
+                type: n8n-nodes-base.manualTrigger
+                typeVersion: 1
+                position: [0, 0]
+                parameters: {}
+              - name: Read
+                type: n8n-nodes-base.postgres
+                typeVersion: 2.6
+                position: [310, 0]
+                credentials: {postgres: {name: RustFlow Demo}}
+                parameters:
+                  operation: executeQuery
+                  query: SELECT $1::text AS event_id
+                  options: {queryReplacement: '={{ $json.event_id }}'}
+            connections:
+              Start: {main: [[{node: Read, type: main, index: 0}]]}
+            settings: {executionOrder: v1}
+    Publish:
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              versionId: {type: string, format: uuid, nullable: true, description: 省略或为 null 时发布最新版本}
+  responses:
+    Error:
+      description: 参数错误、认证失败、资源不存在、状态冲突、幂等冲突或服务异常
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [message]
+            properties:
+              message: {type: string}
+    Workflow:
+      description: 工作流及发布状态
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Workflow'}
+    Execution:
+      description: 执行记录
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Execution'}
+    Credential:
+      description: 仅包含元数据，不返回 data
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Credential'}
+  schemas:
+    Name: {type: string, minLength: 1, maxLength: 256, description: 非空名称，最多 256 个 UTF-8 字节}
+    NextCursor: {type: string, nullable: true, description: 无下一页时为 null}
+    WorkflowPage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: {type: array, items: {$ref: '#/components/schemas/Workflow'}}
+        nextCursor: {$ref: '#/components/schemas/NextCursor'}
+    VersionPage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: {type: array, items: {$ref: '#/components/schemas/Version'}}
+        nextCursor: {$ref: '#/components/schemas/NextCursor'}
+    ExecutionPage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: {type: array, items: {$ref: '#/components/schemas/Execution'}}
+        nextCursor: {$ref: '#/components/schemas/NextCursor'}
+    CredentialPage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: {type: array, items: {$ref: '#/components/schemas/Credential'}}
+        nextCursor: {$ref: '#/components/schemas/NextCursor'}
+
+    WorkflowInput:
+      type: object
+      required: [name, nodes]
+      properties:
+        name: {$ref: '#/components/schemas/Name'}
+        description: {type: string, nullable: true}
+        nodes: {type: array, minItems: 1, maxItems: 128, items: {$ref: '#/components/schemas/Node'}}
+        connections: {$ref: '#/components/schemas/Connections'}
+        settings:
+          type: object
+          properties:
+            executionOrder: {type: string, enum: [v0, v1], default: v1}
+            executionTimeout: {type: integer, minimum: -1, maximum: 3600, description: 秒数，省略或非正值时默认 300 秒}
+            timezone: {type: string, default: UTC, example: Asia/Shanghai}
+        staticData: {type: object, nullable: true}
+        pinData: {type: object, nullable: true}
+        meta: {type: object, nullable: true}
+        nodeGroups: {type: array, items: {type: object}}
+    Snapshot:
+      allOf:
+        - $ref: '#/components/schemas/WorkflowInput'
+        - type: object
+          required: [id, versionId, connections, settings]
+          properties:
+            id: {type: string}
+            versionId: {type: string, format: uuid}
+    Version:
+      type: object
+      required: [workflowId, versionId, name, authors, createdAt, updatedAt]
+      properties:
+        workflowId: {type: string}
+        versionId: {type: string, format: uuid}
+        name: {type: string}
+        description: {type: string, nullable: true}
+        authors: {type: string}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    Workflow:
+      allOf:
+        - $ref: '#/components/schemas/Snapshot'
+        - type: object
+          required: [active, activeVersionId, versionCounter, isArchived, createdAt, updatedAt]
+          properties:
+            active: {type: boolean}
+            activeVersionId: {type: string, format: uuid, nullable: true}
+            activeVersion:
+              type: object
+              nullable: true
+              properties:
+                workflowId: {type: string}
+                versionId: {type: string, format: uuid}
+                name: {type: string}
+                nodes: {type: array, items: {$ref: '#/components/schemas/Node'}}
+                connections: {$ref: '#/components/schemas/Connections'}
+                authors: {type: string}
+                createdAt: {type: string, format: date-time}
+                updatedAt: {type: string, format: date-time}
+            isArchived: {type: boolean}
+            versionCounter: {type: integer}
+            triggerCount: {type: integer}
+            createdAt: {type: string, format: date-time}
+            updatedAt: {type: string, format: date-time}
+            tags: {type: array, items: {type: object}}
+            shared: {type: array, items: {type: object}}
+            sourceWorkflowId: {type: string, nullable: true}
+            parentFolder: {type: object, nullable: true}
+    Connections:
+      type: object
+      description: 按源节点名索引。只支持无环图、主输入 0，If 支持主输出 0 和 1。开启 continueErrorOutput 时在最后追加一个错误输出。
+      additionalProperties:
+        type: object
+        properties:
+          main:
+            type: array
+            maxItems: 3
+            items:
+              type: array
+              nullable: true
+              items:
+                type: object
+                required: [node, type, index]
+                properties:
+                  node: {type: string}
+                  type: {type: string, enum: [main]}
+                  index: {type: integer, enum: [0]}
+    Node:
+      type: object
+      required: [name, type]
+      description: 节点名必须唯一。启用的数据库节点需提供凭据引用和 SQL，Webhook 需 path，定时器需 rule。
+      properties:
+        name: {$ref: '#/components/schemas/Name'}
+        id: {type: string, minLength: 1}
+        type:
+          type: string
+          enum: [n8n-nodes-base.manualTrigger, n8n-nodes-base.webhook, n8n-nodes-base.scheduleTrigger, n8n-nodes-base.postgres, n8n-nodes-base.mySql, n8n-nodes-base.set, n8n-nodes-base.if, n8n-nodes-base.httpRequest, n8n-nodes-base.code, n8n-nodes-base.noOp, n8n-nodes-base.executeWorkflow, n8n-nodes-base.executeWorkflowTrigger]
+        typeVersion: {type: number}
+        position: {type: array, minItems: 2, maxItems: 2, items: {type: number}}
+        disabled: {type: boolean}
+        executeOnce: {type: boolean}
+        alwaysOutputData: {type: boolean}
+        onError: {type: string, enum: [stopWorkflow, continueRegularOutput, continueErrorOutput]}
+        continueOnFail: {type: boolean, description: 未指定 onError 时启用普通输出继续执行}
+        retryOnFail: {type: boolean}
+        maxTries: {type: integer, minimum: 1, maximum: 10, default: 3}
+        waitBetweenTries: {type: integer, minimum: 0, maximum: 60000, default: 1000}
+        credentials:
+          type: object
+          properties:
+            mySql: {oneOf: [{type: object}, {type: string}]}
+            postgres:
+              description: 优先按 ID 查找。只有省略 ID 时才按名称查找。
+              oneOf:
+                - type: string
+                - type: object
+                  anyOf: [{required: [id]}, {required: [name]}]
+                  additionalProperties: false
+                  properties:
+                    id: {type: string, nullable: true}
+                    name: {type: string}
+        parameters:
+          type: object
+          properties:
+            language: {type: string, enum: [javaScript, javascript, pythonNative, python, rhai]}
+            jsCode: {type: string}
+            pythonCode: {type: string}
+            code: {type: string}
+            mode: {type: string, enum: [manual, raw, runOnceForAllItems, runOnceForEachItem, once, each]}
+            source: {type: string, enum: [database, parameter]}
+            workflowId: {oneOf: [{type: string}, {type: object}]}
+            workflowJson: {oneOf: [{type: string}, {type: object}]}
+            workflowInputs: {type: object, properties: {value: {type: object}}}
+            inputSource: {type: string, enum: [passthrough, workflowInputs, jsonExample]}
+            assignments: {oneOf: [{type: object}, {type: array, items: {type: object}}]}
+            conditions: {type: object}
+            includeOtherFields: {type: boolean}
+            url: {type: string}
+            method: {type: string}
+            sendBody: {type: boolean}
+            operation: {type: string, enum: [executeQuery]}
+            query: {type: string, description: 单条 SQL，用 $1、$2 绑定参数，禁止直接嵌入表达式}
+            options:
+              type: object
+              properties:
+                waitForSubWorkflow: {type: boolean, default: true, description: 当前始终同步运行，false 时返回原输入}
+                queryBatching: {type: string, enum: [single, transaction, independently], default: single}
+                queryReplacement:
+                  description: 逗号分隔的参数、数组或受限表达式
+                  example: '={{ [$json.id, $json.body.name] }}'
+                  oneOf:
+                    - {type: string, nullable: true}
+                    - {type: array, items: {}}
+                    - {type: number}
+                    - {type: boolean}
+                replaceEmptyStrings: {type: boolean}
+                largeNumbersOutput: {type: string, enum: [text, numbers], default: text}
+                treatQueryParametersInSingleQuotesAsText: {type: boolean, description: 引号内的占位符始终按文本处理}
+            path: {type: string, minLength: 1, maxLength: 256}
+            httpMethod: {type: string, enum: [GET, POST, PUT, DELETE, PATCH], default: GET}
+            authentication: {type: string, enum: [none]}
+            responseMode: {type: string, enum: [onReceived, lastNode], default: onReceived}
+            responseData: {type: string, enum: [firstEntryJson, allEntries, noData], default: firstEntryJson}
+            rule:
+              type: object
+              required: [interval]
+              properties:
+                interval:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  items:
+                    type: object
+                    properties:
+                      field: {type: string, enum: [seconds, minutes, hours, days, cronExpression], default: days}
+                      secondsInterval: {$ref: '#/components/schemas/Interval'}
+                      minutesInterval: {$ref: '#/components/schemas/Interval'}
+                      hoursInterval: {$ref: '#/components/schemas/Interval'}
+                      daysInterval: {$ref: '#/components/schemas/Interval'}
+                      triggerAtMinute: {type: integer, minimum: 0, maximum: 59}
+                      triggerAtHour: {type: integer, minimum: 0, maximum: 23}
+                      expression: {type: string, maxLength: 256, description: 五或六段 cron 表达式}
+    Interval: {type: integer, minimum: 1, maximum: 100000, default: 1}
+
+    InputItems:
+      type: array
+      minItems: 1
+      maxItems: 5000
+      items: {type: object}
+    Status: {type: string, enum: [new, running, success, error, canceled, crashed]}
+    Execution:
+      type: object
+      required: [id, workflowId, status, mode, finished, createdAt, attempts]
+      properties:
+        id: {type: string}
+        workflowId: {type: string}
+        workflowName: {type: string}
+        workflowVersionId: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/Status'}
+        mode: {type: string, enum: [manual, trigger, webhook, retry]}
+        finished: {type: boolean, description: 仅成功时为 true，判断是否结束请查看 status}
+        retryOf: {type: string, nullable: true}
+        retrySuccessId: {type: string, nullable: true}
+        workerId: {type: string, nullable: true}
+        attempts: {type: integer}
+        createdAt: {type: string, format: date-time}
+        startedAt: {type: string, format: date-time, nullable: true}
+        stoppedAt: {type: string, format: date-time, nullable: true}
+        waitTill: {type: string, format: date-time, nullable: true}
+        storedAt: {type: string, enum: [db]}
+        jsonSizeBytes: {type: integer}
+        workflowData: {$ref: '#/components/schemas/Snapshot'}
+        customData: {type: object}
+        data:
+          type: object
+          properties:
+            startData: {type: object}
+            resultData:
+              type: object
+              required: [runData]
+              properties:
+                lastNodeExecuted: {type: string}
+                error: {$ref: '#/components/schemas/ExecutionError'}
+                runData:
+                  type: object
+                  description: 按节点名索引，每个数组元素对应一次到达该节点的执行。
+                  additionalProperties:
+                    type: array
+                    items: {$ref: '#/components/schemas/NodeRun'}
+    ExecutionError:
+      type: object
+      properties:
+        name: {type: string}
+        message: {type: string}
+        node: {$ref: '#/components/schemas/Node'}
+    NodeRun:
+      type: object
+      properties:
+        startTime: {type: integer, format: int64, description: Unix 毫秒时间戳}
+        executionTime: {type: integer, format: int64, description: 执行耗时毫秒}
+        executionIndex: {type: integer}
+        executionStatus: {type: string, enum: [success, error]}
+        source: {type: array, items: {type: object}}
+        error: {$ref: '#/components/schemas/ExecutionError'}
+        data:
+          type: object
+          properties:
+            main:
+              type: array
+              items:
+                type: array
+                items:
+                  type: object
+                  required: [json]
+                  properties:
+                    json: {type: object}
+                    pairedItem:
+                      type: object
+                      properties:
+                        item: {type: integer}
+
+    DatabaseFields:
+      type: object
+      properties:
+        host: {type: string}
+        port:
+          description: PostgreSQL 默认 5432，MySQL 默认 3306
+          oneOf:
+            - {type: integer, minimum: 1, maximum: 65535}
+            - {type: string, pattern: '^[0-9]+$'}
+        database: {type: string}
+        user: {type: string}
+        password: {type: string, writeOnly: true}
+        ssl: {oneOf: [{type: string, enum: [disable, allow, require]}, {type: boolean}]}
+        caCertificate: {type: string, description: PEM 格式的 CA 证书}
+        clientCertificate: {type: string}
+        clientPrivateKey: {type: string, writeOnly: true}
+        allowUnauthorizedCerts: {type: boolean, enum: [false]}
+        sshTunnel: {type: boolean, enum: [false]}
+    CredentialCreate:
+      type: object
+      required: [name, type, data]
+      properties:
+        id: {type: string, pattern: '^[a-zA-Z0-9_-]{1,16}$'}
+        name: {$ref: '#/components/schemas/Name'}
+        type: {type: string, enum: [postgres, mySql]}
+        description: {type: string, nullable: true, maxLength: 512}
+        data:
+          allOf:
+            - $ref: '#/components/schemas/DatabaseFields'
+            - {type: object, required: [host, database, user]}
+    CredentialPatch:
+      type: object
+      properties:
+        name: {$ref: '#/components/schemas/Name'}
+        type: {type: string, enum: [postgres, mySql]}
+        description: {type: string, nullable: true, maxLength: 512}
+        isPartialData: {type: boolean, default: false, description: 设为 true 时仅合并提供的字段，否则提交 data 时须提供完整配置}
+        data: {$ref: '#/components/schemas/DatabaseFields'}
+    Credential:
+      type: object
+      required: [id, name, type, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        type: {type: string, enum: [postgres, mySql]}
+        description: {type: string, nullable: true}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        isManaged: {type: boolean}
+        isGlobal: {type: boolean}
+        isResolvable: {type: boolean}
+        resolvableAllowFallback: {type: boolean}
+        resolverId: {type: string, nullable: true}
+        shared: {type: array, items: {type: object}}

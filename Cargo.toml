@@ -1,0 +1,41 @@
+[package]
+name = "rustflow"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.93"
+
+[dependencies]
+rquickjs = "0.15"
+rhai = { version = "1.27", features = ["serde", "no_module"] }
+libc = "0.2"
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust","rustls-tls","aws-lc-rs","tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","json","stream"] }
+anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+croner = "3"
+deadpool-postgres = "0.14"
+redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = "0.13"
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+webpki-roots = "1"
+
+[profile.dev]
+debug = 1

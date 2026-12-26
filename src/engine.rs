@@ -1,0 +1,290 @@
+//! Compile n8n workflow JSON on admission and again from the worker's immutable snapshot.
+mod graph;
+mod lineage;
+mod nodes;
+pub use nodes::catalog;
+pub fn credential_type(node: &Value) -> Option<&'static str> {
+    nodes::spec(node["type"].as_str()?).ok()?.credential
+}
+mod params;
+mod postgres;
+#[cfg(test)]
+mod tests;
+
+use chrono::Utc;
+use futures_util::future::BoxFuture;
+use graph::Plan;
+pub use postgres::credential_ref;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
+};
+
+pub type Credentials = HashMap<(&'static str, String, bool), Value>;
+
+/// How deep a workflow may call other workflows. n8n has no limit because the
+/// recursion would be a queue round trip; ours runs inline, so the depth is the
+/// only thing standing between a cycle and a worker that never returns.
+pub(super) const MAX_SUBFLOW_DEPTH: u8 = 5;
+
+/// Resolution of `EXECUTE_WORKFLOW` targets. The engine never touches the
+/// database itself: the worker supplies this so credentials are resolved by the
+/// same code path as the parent workflow and never enter the engine's snapshot.
+pub trait Workflows: Send + Sync {
+    fn resolve<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(Value, Credentials), String>>;
+}
+
+#[cfg(test)]
+pub(super) struct NoWorkflows;
+#[cfg(test)]
+impl Workflows for NoWorkflows {
+    fn resolve<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(Value, Credentials), String>> {
+        let message = format!("sub-workflow {id} cannot be resolved here");
+        Box::pin(async move { Err(message) })
+    }
+}
+
+pub(super) struct Context<'a> {
+    workflow: &'a Value,
+    credentials: &'a Credentials,
+    execution_id: &'a str,
+    broker: &'a crate::tasks::Broker,
+    workflows: &'a dyn Workflows,
+    depth: u8,
+    lineage: Option<lineage::Lineage<'a>>,
+}
+
+pub fn validate(workflow: &Value) -> Result<(), String> {
+    Plan::parse(workflow).map(|_| ())
+}
+
+/// The caller supplies raw JSON objects and receives the n8n resultData object.
+/// Secrets live only in Context. Neither the graph nor the trace is enriched with them.
+#[cfg(test)]
+async fn run(
+    workflow: &Value,
+    start: &str,
+    items: &[Value],
+    credentials: &Credentials,
+    execution_id: &str,
+) -> Value {
+    run_with(
+        workflow,
+        start,
+        items,
+        credentials,
+        execution_id,
+        &crate::tasks::Broker::for_tests(),
+        &NoWorkflows,
+    )
+    .await
+}
+
+pub async fn run_with(
+    workflow: &Value,
+    start: &str,
+    items: &[Value],
+    credentials: &Credentials,
+    execution_id: &str,
+    broker: &crate::tasks::Broker,
+    workflows: &dyn Workflows,
+) -> Value {
+    let ctx = Context {
+        workflow,
+        credentials,
+        execution_id,
+        broker,
+        workflows,
+        depth: 0,
+        lineage: None,
+    };
+    match execute(&ctx, start, items).await {
+        Ok(result) => result,
+        Err(message) => json!({"runData": {}, "error": {
+            "name": "WorkflowOperationError", "message": message
+        }}),
+    }
+}
+
+pub(super) async fn execute(
+    ctx: &Context<'_>,
+    start: &str,
+    items: &[Value],
+) -> Result<Value, String> {
+    let plan = Plan::parse(ctx.workflow)?;
+    let first = plan
+        .nodes
+        .iter()
+        .position(|node| node.name == start)
+        .ok_or("unknown start node")?;
+    if items.is_empty() || items.len() > 5000 || !items.iter().all(Value::is_object) {
+        return Err("expected 1 to 5000 input objects".into());
+    }
+    let mut result = json!({"runData": {}});
+    let mut runs = serde_json::Map::new();
+    // Store only references to completed runs on the work list, even on wide fan-out.
+    let mut pending = VecDeque::from([(first, None::<(&str, usize, usize)>)]);
+    let mut remaining = 16 * 1024 * 1024_usize;
+    let mut remaining_rows = 100_000_usize;
+    let mut index = 0;
+    while let Some((id, previous)) = pending.pop_front() {
+        // Pass-through chains have no I/O but must still yield to lease and timeout checks.
+        tokio::task::yield_now().await;
+        let node = &plan.nodes[id];
+        let (mut input, source): (Vec<&Value>, Value) = match previous {
+            None => (items.iter().collect(), json!([])),
+            Some((name, run, port)) => {
+                let rows = &runs[name][run]["data"]["main"][port];
+                let input = rows
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|row| &row["json"])
+                    .collect();
+                (
+                    input,
+                    json!([{"previousNode":name, "previousNodeOutput":port, "previousNodeRun":run}]),
+                )
+            }
+        };
+        if node.execute_once {
+            input.truncate(1);
+        }
+        // The borrowed view is confined to this invocation. A retry sees the same lineage.
+        let local = Context {
+            lineage: Some(lineage::Lineage {
+                runs: &runs,
+                prev: previous,
+                run: runs
+                    .get(node.name)
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
+            }),
+            ..*ctx
+        };
+        let start_time = Utc::now().timestamp_millis();
+        let timer = Instant::now();
+        let mut tries = 0_u32;
+        let mut failure: Option<String> = None;
+        let mut produced: Option<nodes::Outputs> = None;
+        while tries < node.max_tries {
+            tries += 1;
+            let attempt = if node.disabled && node.spec.trigger {
+                Err("trigger is disabled".to_string())
+            } else {
+                node.op.execute(&local, &input).await
+            };
+            match attempt {
+                Ok(mut rows) => {
+                    if node.disabled {
+                        rows.resize_with(node.spec.outputs.len(), Vec::new);
+                    }
+                    if rows.len() != node.spec.outputs.len() {
+                        // Structural, not transient: retrying cannot fix it.
+                        failure = Some("node returned invalid output count".into());
+                        break;
+                    }
+                    produced = Some(rows);
+                    break;
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    if tries < node.max_tries {
+                        tokio::time::sleep(Duration::from_millis(node.wait_between_tries)).await;
+                    }
+                }
+            }
+        }
+        let mut task = json!({
+            "startTime":start_time,"executionTime":timer.elapsed().as_millis(),
+            "executionIndex":index, "source":source,"hints":[],"tries":tries
+        });
+        index += 1;
+        result["lastNodeExecuted"] = json!(node.name);
+        let succeeded = produced.is_some();
+        let rows = if let Some(mut rows) = produced {
+            if node.always_output && rows.iter().all(Vec::is_empty) {
+                rows[0].push(json!({"json":{}}));
+            }
+            task["executionStatus"] = json!("success");
+            // The error output exists on successful runs too, but is empty.
+            rows.resize_with(node.next.len(), Vec::new);
+            rows
+        } else {
+            let message = failure.unwrap_or_else(|| "node produced no output".into());
+            let error = json!({"name":"NodeOperationError","node":node.raw,"message":message});
+            task["executionStatus"] = json!("error");
+            task["error"] = error.clone();
+            let Some(port) = node.error_port else {
+                crate::metrics::node(node.spec.kind, timer.elapsed(), false);
+                result["error"] = error;
+                runs.entry(node.name)
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .ok_or("invalid internal run history")?
+                    .push(task);
+                break;
+            };
+            let mut rows = vec![Vec::new(); node.next.len()];
+            if port == 0 {
+                // Continue with the last valid input, keeping item pairing intact.
+                rows[port] = input
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| json!({"json":item,"pairedItem":{"item":i}}))
+                    .collect();
+            } else {
+                rows[port].push(json!({"json":{"error":{"name":"NodeOperationError","message":message}},"pairedItem":{"item":0}}));
+            }
+            rows
+        };
+        let node_runs = runs
+            .entry(node.name)
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or("invalid internal run history")?;
+        let len = serde_json::to_vec(&rows).map_err(|e| e.to_string())?.len();
+        let count = rows.iter().map(Vec::len).sum::<usize>();
+        if len > remaining || count > remaining_rows {
+            let message = if len > remaining {
+                "execution output exceeds 16 MiB"
+            } else {
+                "execution output exceeds 100000 items"
+            };
+            let error = json!({"name":"NodeOperationError","node":node.raw,"message":message});
+            task["executionStatus"] = json!("error");
+            task["error"] = error.clone();
+            result["error"] = error;
+            node_runs.push(task);
+            crate::metrics::node(node.spec.kind, timer.elapsed(), false);
+            break;
+        }
+        remaining_rows -= count;
+        remaining -= len;
+        crate::metrics::node(node.spec.kind, timer.elapsed(), succeeded);
+        let run = node_runs.len();
+        let downstream = node
+            .next
+            .iter()
+            .zip(&rows)
+            .enumerate()
+            .filter(|(_, (_, items))| !items.is_empty())
+            .flat_map(|(port, (targets, _))| {
+                targets
+                    .iter()
+                    .map(move |&next| (next, Some((node.name, run, port))))
+            });
+        if plan.v1 {
+            for task in downstream.rev() {
+                pending.push_front(task);
+            }
+        } else {
+            pending.extend(downstream);
+        }
+        task["data"]["main"] = Value::Array(rows.into_iter().map(Value::Array).collect());
+        node_runs.push(task);
+    }
+    result["runData"] = Value::Object(runs);
+    Ok(result)
+}

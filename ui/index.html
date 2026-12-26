@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>RustFlow · 工作流</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside id="dock">
+    <div class="brand" aria-label="RustFlow" title="RustFlow">
+      <svg aria-hidden="true" width="36" height="36" viewBox="0 0 36 36">
+        <path stroke="#ff7657" stroke-width="4" d="M8 10h14c8 0 8 12 0 12H12l-4 4" fill="none"/>
+        <path stroke="#fff" stroke-width="4" d="M8 10V7m0 19v3m14-7 6 6" fill="none"/>
+        <circle cx="8" cy="9" r="6" fill="#ff7657"/><circle cx="8" cy="27" r="6" fill="white"/>
+        <circle cx="28" cy="27" r="5" fill="#ff7657"/>
+      </svg>
+    </div>
+    <nav id="nav" aria-label="工作空间"></nav>
+    <div id="connection"></div>
+  </aside>
+  <main>
+    <div id="notice"></div>
+    <header id="toolbar"></header>
+    <section id="workspace"></section>
+  </main>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="toast" role="status" hidden></div>
+  <input id="json-file" type="file" accept="application/json,.json" hidden>
+  <noscript>请启用 JavaScript 使用 RustFlow。</noscript>
+</body>
+</html>

@@ -1,0 +1,108 @@
+version: "3.8"
+x-service: &service
+  build: .
+  image: localhost/rustflow:0.5.0
+  restart: unless-stopped
+  read_only: true
+  stop_grace_period: 5m10s
+  depends_on:
+    metadata:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+x-database: &database
+  DATABASE_URL: postgresql://rustflow:${RUSTFLOW_DB_PASSWORD:?Run scripts/compose-env.sh}@metadata:5432/rustflow?sslmode=disable
+  N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Run scripts/compose-env.sh}
+
+  EXECUTIONS_MODE: queue
+  QUEUE_BULL_REDIS_HOST: redis
+  QUEUE_BULL_REDIS_PORT: "6379"
+  QUEUE_BULL_REDIS_PASSWORD: ${QUEUE_BULL_REDIS_PASSWORD:?Run scripts/compose-env.sh}
+
+x-worker: &worker
+  RUSTFLOW_HTTP_ORIGINS: ${RUSTFLOW_HTTP_ORIGINS:-""}
+  <<: *database
+  N8N_RUNNERS_BROKER_LISTEN_ADDRESS: 0.0.0.0
+  N8N_RUNNERS_BROKER_PORT: "17869"
+  RUSTFLOW_CONCURRENCY: ${RUSTFLOW_CONCURRENCY:-4}
+  RUSTFLOW_LEASE_SECONDS: ${RUSTFLOW_LEASE_SECONDS:-30}
+
+x-runner: &runner
+  image: localhost/rustflow:0.5.0
+  restart: unless-stopped
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges"]
+  command: ["task-runner"]
+
+services:
+  redis:
+    image: docker.io/library/redis:7.4-bookworm
+    restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: ${QUEUE_BULL_REDIS_PASSWORD:?Run scripts/compose-env.sh}
+    command: ["sh", "-ec", 'exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory-policy noeviction --requirepass "$$REDISCLI_AUTH"']
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  metadata:
+    image: docker.io/library/postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rustflow
+      POSTGRES_USER: rustflow_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/compose-env.sh}
+      RUSTFLOW_DB_PASSWORD: ${RUSTFLOW_DB_PASSWORD:?Run scripts/compose-env.sh}
+    volumes:
+      - metadata:/var/lib/postgresql/data
+      - ./deploy/01-role.sql:/docker-entrypoint-initdb.d/01-role.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rustflow_admin", "-d", "rustflow"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  master:
+    <<: *service
+    command: ["master", "--bind", "0.0.0.0:5678"]
+    environment:
+      <<: *database
+      N8N_API_KEY: ${N8N_API_KEY:?Run scripts/compose-env.sh}
+      RUSTFLOW_WEBHOOK_KEY: ${RUSTFLOW_WEBHOOK_KEY:?Run scripts/compose-env.sh}
+    ports:
+      - "127.0.0.1:${RUSTFLOW_PORT:-20878}:5678"
+  worker-1:
+    <<: *service
+    command: ["worker", "--id", "worker-1"]
+    environment:
+      <<: *worker
+      N8N_RUNNERS_AUTH_TOKEN: ${RUNNER_TOKEN_1:?Run scripts/compose-env.sh}
+  runner-1:
+    <<: *runner
+    depends_on: [worker-1]
+    environment:
+      RUSTFLOW_RUNNER_ID: runner-1
+      N8N_RUNNERS_AUTH_TOKEN: ${RUNNER_TOKEN_1:?Run scripts/compose-env.sh}
+      N8N_RUNNERS_TASK_BROKER_URI: http://worker-1:17869
+      N8N_RUNNERS_MAX_CONCURRENCY: ${RUSTFLOW_CONCURRENCY:-4}
+  worker-2:
+    <<: *service
+    command: ["worker", "--id", "worker-2"]
+    environment:
+      <<: *worker
+      N8N_RUNNERS_AUTH_TOKEN: ${RUNNER_TOKEN_2:?Run scripts/compose-env.sh}
+  runner-2:
+    <<: *runner
+    depends_on: [worker-2]
+    environment:
+      RUSTFLOW_RUNNER_ID: runner-2
+      N8N_RUNNERS_AUTH_TOKEN: ${RUNNER_TOKEN_2:?Run scripts/compose-env.sh}
+      N8N_RUNNERS_TASK_BROKER_URI: http://worker-2:17869
+      N8N_RUNNERS_MAX_CONCURRENCY: ${RUSTFLOW_CONCURRENCY:-4}
+volumes:
+  metadata:
+  redis-data:

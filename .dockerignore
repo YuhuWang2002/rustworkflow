@@ -1,0 +1,12 @@
+*
+!Cargo.lock
+!Cargo.toml
+!src/
+!src/**
+!ui/
+!ui/index.html
+!ui/app.js
+!ui/style.css
+ui/.verify/
+!migrations/
+!migrations/*.sql

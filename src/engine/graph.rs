@@ -1,0 +1,208 @@
+use super::nodes;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+pub(super) struct Node<'a> {
+    pub name: &'a str,
+    pub raw: &'a Value,
+    pub op: Box<dyn nodes::Node + 'a>,
+    pub spec: &'static nodes::NodeSpec,
+    pub next: Vec<Vec<usize>>,
+    pub disabled: bool,
+    pub execute_once: bool,
+    pub always_output: bool,
+    /// None stops, Some(0) continues on the main port, otherwise use a dedicated port.
+    pub error_port: Option<usize>,
+    /// `retryOnFail` policy. Distinct from `rf_executions.attempts`, which is
+    /// the queue's lease generation and must never be reused for node retries.
+    pub max_tries: u32,
+    pub wait_between_tries: u64,
+}
+
+impl<'a> Node<'a> {
+    fn parse(raw: &'a Value, name: &'a str) -> Result<Self, String> {
+        let flag = |key: &str| match raw.get(key) {
+            None => Ok(false),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("{key} must be boolean")),
+        };
+        let disabled = flag("disabled")?;
+        let legacy = flag("continueOnFail")?;
+        let retry = flag("retryOnFail")?;
+        let max_tries = match (retry, raw.get("maxTries")) {
+            (false, _) => 1,
+            (true, None | Some(Value::Null)) => 3,
+            (true, Some(v)) => v
+                .as_u64()
+                .filter(|n| (1..=10).contains(n))
+                .ok_or("maxTries must be 1 to 10")? as u32,
+        };
+        let wait_between_tries = match (retry, raw.get("waitBetweenTries")) {
+            (false, _) => 0,
+            (true, None | Some(Value::Null)) => 1000,
+            (true, Some(v)) => v
+                .as_u64()
+                .filter(|n| *n <= 60_000)
+                .ok_or("waitBetweenTries must be 0 to 60000")?,
+        };
+        let kind = raw["type"].as_str().ok_or("missing node type")?;
+        let spec = nodes::spec(kind)?;
+        let error_port = match raw.get("onError") {
+            None if legacy => Some(0),
+            None => None,
+            Some(v) if v == "stopWorkflow" => None,
+            Some(v) if v == "continueRegularOutput" => Some(0),
+            Some(v) if v == "continueErrorOutput" => Some(spec.outputs.len()),
+            _ => return Err("invalid onError policy".into()),
+        };
+        let op = if disabled {
+            Box::new(nodes::Pass(false)) as Box<dyn nodes::Node>
+        } else {
+            (spec.build)(raw)?
+        };
+        Ok(Node {
+            name,
+            raw,
+            op,
+            spec,
+            next: vec![
+                Vec::new();
+                spec.outputs.len() + usize::from(error_port == Some(spec.outputs.len()))
+            ],
+            disabled,
+            execute_once: !disabled && flag("executeOnce")?,
+            always_output: !disabled && flag("alwaysOutputData")?,
+            error_port,
+            max_tries,
+            wait_between_tries,
+        })
+    }
+}
+
+pub(super) struct Plan<'a> {
+    pub nodes: Vec<Node<'a>>,
+    pub v1: bool,
+}
+
+impl<'a> Plan<'a> {
+    pub fn parse(workflow: &'a Value) -> Result<Self, String> {
+        let raw = workflow["nodes"]
+            .as_array()
+            .ok_or("nodes must be an array")?;
+        if !(1..=128).contains(&raw.len()) {
+            return Err("expected 1 to 128 nodes".into());
+        }
+        let v1 = match workflow["settings"].get("executionOrder") {
+            None => true,
+            Some(v) if v == "v1" => true,
+            Some(v) if v == "v0" => false,
+            _ => return Err("executionOrder must be v0 or v1".into()),
+        };
+
+        let mut nodes = Vec::new();
+        let mut names = HashMap::new();
+        let mut ids = HashSet::new();
+        for node in raw {
+            let name = node["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+                .ok_or("node name must contain 1 to 256 bytes")?;
+            if names.insert(name, nodes.len()).is_some() {
+                return Err(format!("duplicate node name: {name}"));
+            }
+            if let Some(id) = node.get("id") {
+                let id = id
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("invalid node id")?;
+                if !ids.insert(id) {
+                    return Err(format!("duplicate node id: {id}"));
+                }
+            }
+            nodes.push(Node::parse(node, name).map_err(|e| format!("{name}: {e}"))?);
+        }
+
+        let connections = workflow["connections"]
+            .as_object()
+            .ok_or("connections must be an object")?;
+        for (source, ports) in connections {
+            let &from = names
+                .get(source.as_str())
+                .ok_or_else(|| format!("unknown source: {source}"))?;
+            let ports = ports
+                .as_object()
+                .ok_or("node connections must be an object")?;
+            if ports.is_empty() {
+                continue;
+            }
+            let outputs = ports
+                .get("main")
+                .and_then(Value::as_array)
+                .filter(|arr| arr.len() <= nodes[from].next.len() && ports.len() == 1)
+                .ok_or_else(|| {
+                    format!(
+                        "{source}: unsupported output port (declare onError: continueErrorOutput for an error branch)"
+                    )
+                })?;
+            for (port, edges) in outputs.iter().enumerate() {
+                if edges.is_null() {
+                    continue;
+                }
+                for edge in edges
+                    .as_array()
+                    .ok_or("expected an array of main connections")?
+                {
+                    if edge["type"] != "main" || edge["index"] != 0 {
+                        return Err("only main input 0 is supported".into());
+                    }
+                    let target = edge["node"].as_str().ok_or("missing destination node")?;
+                    let &to = names
+                        .get(target)
+                        .ok_or_else(|| format!("unknown destination: {target}"))?;
+                    if nodes[to].spec.trigger {
+                        return Err(format!("trigger {target} cannot have an input"));
+                    }
+                    if nodes[from].next[port].contains(&to) {
+                        return Err(format!("duplicate connection: {source} -> {target}"));
+                    }
+                    nodes[from].next[port].push(to);
+                }
+                if v1 {
+                    nodes[from].next[port].sort_by(|&a, &b| {
+                        let pos = |idx: usize, axis: usize| {
+                            raw[idx]["position"][axis].as_f64().unwrap_or(0.)
+                        };
+                        pos(a, 1)
+                            .total_cmp(&pos(b, 1))
+                            .then_with(|| pos(a, 0).total_cmp(&pos(b, 0)))
+                    });
+                }
+            }
+        }
+        let mut costs = vec![None; nodes.len()];
+        for i in 0..nodes.len() {
+            visits(&nodes, &mut costs, i)?;
+        }
+        Ok(Plan { nodes, v1 })
+    }
+}
+
+// A converging node runs for each upstream arrival. Count paths before any SQL
+// executes so a compact diamond chain cannot cause exponentially many writes.
+fn visits(nodes: &[Node<'_>], costs: &mut [Option<usize>], i: usize) -> Result<usize, String> {
+    match costs[i] {
+        Some(0) => return Err(format!("cycle at node {}", nodes[i].name)),
+        Some(n) => return Ok(n),
+        None => costs[i] = Some(0),
+    }
+    let mut count = 1;
+    for &child in nodes[i].next.iter().flatten() {
+        count += visits(nodes, costs, child)?;
+        if count > 512 {
+            return Err("a single start may cause more than 512 node executions".into());
+        }
+    }
+    costs[i] = Some(count);
+    Ok(count)
+}

@@ -1,0 +1,49 @@
+{
+  "name": "RustFlow Demo",
+  "nodes": [
+    {
+      "id": "0237bca4-27cb-4aec-a3a2-e7788fad3cbe",
+      "name": "Start",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 0],
+      "parameters": {}
+    },
+    {
+      "id": "20fcace9-12fe-4411-ba90-23cd45676257",
+      "name": "Read",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [310, 0],
+      "credentials": { "postgres": { "name": "RustFlow Demo" } },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COALESCE($1::text, 'from-ui') AS event_id, COALESCE($2::text, 'Hello RustFlow') AS message",
+        "options": {
+          "queryReplacement": "={{ [$json.event_id, $json.message] }}"
+        }
+      }
+    },
+    {
+      "id": "f23fe13f-89b0-4598-beab-f810c39d4445",
+      "name": "Write",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [620, 0],
+      "credentials": { "postgres": { "name": "RustFlow Demo" } },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO rf_demo_events (event_id, message) VALUES ($1::text, $2::text) ON CONFLICT (event_id) DO UPDATE SET message = EXCLUDED.message RETURNING event_id, message",
+        "options": {
+          "queryReplacement": "={{ [$json.event_id, $json.message] }}",
+          "queryBatching": "transaction"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Start": { "main": [[{ "node": "Read", "type": "main", "index": 0 }]] },
+    "Read": { "main": [[{ "node": "Write", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" }
+}

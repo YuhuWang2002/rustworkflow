@@ -1,0 +1,137 @@
+# 表达式语言
+
+节点参数里以 `=` 开头的字符串是表达式。RustFlow 0.5 的表达式是**自研的受限文法**，由 `src/engine/params/expr.rs` 解析成语法树后在 worker 内求值：不发请求、不起脚本进程、不做字符串拼接 SQL。它不是 JavaScript 解释器，也不是 `eval`。
+
+从头到尾只有三件事：解析、取值、绑定成 `$n` 参数。SQL 里的 `{{ }}` 永远不会被拼进语句文本。
+
+## 两种上下文
+
+| 上下文 | 入口 | 规则 |
+| --- | --- | --- |
+| 单值属性（`Set` 的值、`If` 的左右值、`HTTP` 的 `jsonBody`、子流程的 `workflowInputs.value`） | `Parameters::fields` | 一个属性只产出一个值。**不会**把数组摊平成多个参数 |
+| SQL 参数（`options.queryReplacement`） | `Parameters::parse` | 支持 `a, b` 逗号列表、`[...]` JSON 数组，以及 `{{ }}` 逐项展开；SQL 模式才是“多条参数”的唯一入口 |
+
+同一句 SQL 的两个绑定值不能靠数组变多——那是 `field_mode_does_not_expand_syntactic_list` 这条单测在守的边界。
+
+## 语法
+
+字面量：`12`、`1.5`、`"text"`、`'text'`（含 `\n`、`\uXXXX` 转义）、`true`、`false`、`null`、`[a, b]`、`{"key": value}`。
+
+对象字面量的**键必须是带引号的字符串**，`{key: 1}` 不合法。
+
+运算符优先级从低到高：
+
+| 级别 | 运算符 | 说明 |
+| --- | --- | --- |
+| 1 | `cond ? a : b` | 三元，`cond` 为真取 `a` |
+| 2 | `??` | 左值为 `null` 时取右值 |
+| 3 | `\|\|` | 左值真则返回左值，否则返回右值（返回**值**，不是布尔） |
+| 4 | `&&` | 同上，短路 |
+| 5 | `==` `!=` `===` `!==` | `==` 宽松比较，`===` 严格比较 |
+| 6 | `<` `<=` `>` `>=` | 两侧都是字符串按字典序，否则转数字 |
+| 7 | `+` `-` | `+` 任一侧是字符串则拼接，否则数值相加 |
+| 8 | `*` `/` `%` | 除数为 0 直接报错（不像 JS 得到 `Infinity`） |
+| 9 | `!` `-` `+` | 一元 |
+| 10 | `.name` `[expr]` `(args)` `?.name` `?.[expr]` `?.(args)` | 后缀，支持可选链 |
+
+示例：
+
+```
+={{ $json.price * $json.qty }}
+={{ $json.id.toUpperCase() + "-" + $itemIndex }}
+={{ $json.customer ? $json.customer.name : "匿名" }}
+={{ $json.note ?? "" }}
+={{ $json.rows[0]['商品 名'] }}
+={{ $json.body?.items?.[0]?.sku }}
+```
+
+SQL 参数模式还支持数组与列表写法（单值属性不支持）：
+
+```
+=[{{ $json.id }}, 42]
+={{ $json.id }}, {{ $json.status }}
+```
+
+## 内置变量
+
+| 写法 | 含义 |
+| --- | --- |
+| `$json` | 当前项的数据对象（`$json.a.b`、`$json.rows[0].name`） |
+| `$itemIndex` | 当前项在本次节点输入批次中的下标，从 0 开始 |
+| `$runIndex` | 当前节点在该次执行中的第几次运行，从 0 开始 |
+| `$workflow.id` / `$workflow.name` | 当前工作流 |
+| `$execution.id` | 当前执行 ID |
+| `$input.item.json` / `$input.first()` / `$input.last()` / `$input.all()` | 本节点输入批次；`.all()[i]` 按下标取 |
+| `$node["节点名"].json` / `.item` | 上游节点的输出。取值走配对关系（见下节） |
+| `$( "节点名" ).json` | 与 `$node["节点名"]` 等价 |
+| `Number(x)` / `String(x)` | 显式转换 |
+
+## 方法与属性
+
+只认白名单，其余一律报 `unsupported method`：
+
+| 类别 | 成员 |
+| --- | --- |
+| 字符串 | `toLowerCase` `toUpperCase` `trim` `trimStart` `trimEnd` `includes` `startsWith` `endsWith` `indexOf` `slice` `substring` `split` `replace` `replaceAll` `concat` `charAt` `padStart` `padEnd` `toString` `join` |
+| 批次 | `first()` `last()` `all()` `item`（`first`/`last`/`all` 可带下标参数） |
+| 长度 | `.length`（字符串、数组） |
+
+参数个数按上表校验，超了报 `wrong number of arguments`。
+
+## 跨节点取值与配对
+
+`$node["Read"].json` 不是"取那个节点的第一项"，而是按 `pairedItem` 溯源：上游第 3 条产出，取的就是上游第 3 次运行的第 3 条。链路实现是 `src/engine/lineage.rs`，上限 100000 个状态。
+
+如果上游存在多条输出且**无法唯一确定**对应关系（例如多个起点各自汇入同一节点），取值会直接报错要求改用显示配对，不猜。对应单测：`linked_follows_runs_ports_and_pair_shapes`、`linked_rejects_ambiguous_paths`。
+
+## 模板字符串
+
+`=` 前缀的字符串可以混排文本和表达式：
+
+```
+=Bearer {{ $json.token }}
+={{ $json.id }}-{{ $json.region }}
+```
+
+整个模板是**一个**参数。单引号、`=` 出现在中间都不会被当成新表达式（`mixed_equals_template_is_one_parameter`）。没有 `=` 前缀却在文本里夹 `{{ }}` 会被拒绝（`bare_mixed_template_suffix_is_rejected`），这与 n8n 要求 `=` 前缀一致。
+
+## 限制
+
+| 项 | 上限 | 触发后果 |
+| --- | --- | --- |
+| 单条表达式长度 | 10000 字符 | 准入失败 |
+| AST 深度 | 32 层 | 准入失败 |
+| 运算符/括号类字符 | 256 个 | 准入失败 `expression too complex` |
+| 模板预扫描的括号与访问链深度 | 64 层 | 准入失败 |
+| 一个模板串内的 `{{ }}` | 64 个 | 准入失败 |
+| 单次绑定 | 256 个参数、1024 个表达式、100000 个值、8 MiB | 准入或执行失败 |
+| 单条求值结果 | 序列化后 8 MiB | 执行失败 |
+
+所有语法错误在**保存工作流时**报 400，不会留到执行期才炸。
+
+## 与 n8n 的差异
+
+表达式是子集，不是兼容层。已知差异：
+
+| 项 | n8n | RustFlow 0.5 |
+| --- | --- | --- |
+| 引擎 | 真 JS（沙箱 + `tournament` 改写） | 自研文法 + 白名单 |
+| 日期时间 | `$now`、`$today`、`$now.minus(7,'days')` | **不支持**，请用 SQL 的 `now()` 或 Code 节点 |
+| 环境变量 | `$env`、`$vars` | **不支持**，请放凭据或节点参数 |
+| 集合函数 | `$items("Node")`、`$jmespath()`、`$if()` | **不支持**；跨节点请写 `$node["Node"].all()` |
+| 数组方法 | `.map()`、`.filter()`、箭头函数 | **不支持** |
+| 缺失字段 | 得到 `undefined`，多数节点会报错 | **静默返回 `null`**，绑定成 SQL NULL |
+| HTTP URL | 支持 `{{ }}` 插值 | **不支持**，URL 必须是静态字符串 |
+| `+`、`/` 边界 | 除 0 得 `Infinity` | 除 0 报错 |
+
+缺失字段返回 `null` 这一条最需要注意：`INSERT ... VALUES ($1)` 遇到不存在的字段会写进 NULL 而执行状态仍是 success。对可能缺失的字段一律写 `?? 默认值`，或先用 `If` 节点判空。严格报错模式尚未提供。
+
+需要真正的任意计算时，用 Code 节点（QuickJS / Python / Rhai），不要指望表达式。
+
+## 迁移建议
+
+1. SQL 里不要拼字符串，保留 `$1, $2`，值走 `options.queryReplacement`。
+2. `{{ $json.a * 100 }}` 这类运算现在可以直接写；`{{ $now }}` 这类换 `now()` 或 Code。
+3. 跨节点引用优先 `$node["上游"].json`；需要整批数据时 `$node["上游"].all()`。
+4. 可能不存在的字段加 `??`，别依赖静默 NULL。
+5. HTTP 动态路径要么改成一个静态模板 + body 传参，要么在 Code 节点里发请求。

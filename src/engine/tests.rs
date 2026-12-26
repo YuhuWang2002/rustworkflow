@@ -1,0 +1,673 @@
+use super::*;
+
+fn graph() -> Value {
+    json!({
+        "id":"flow-1","name":"Branch",
+        "nodes":[
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Lower","type":"n8n-nodes-base.noOp","position":[200,200]},
+            {"name":"Upper","type":"n8n-nodes-base.noOp","position":[200,0]},
+            {"name":"End","type":"n8n-nodes-base.noOp"}
+        ],
+        "connections":{
+            "Start":{"main":[[
+                {"node":"Lower","type":"main","index":0},
+                {"node":"Upper","type":"main","index":0}
+            ]]},
+            "Upper":{"main":[[{"node":"End","type":"main","index":0}]]},
+            "Lower":{"main":[[{"node":"End","type":"main","index":0}]]}
+        }
+    })
+}
+
+fn postgres() -> Value {
+    json!({
+        "name":"End","type":"n8n-nodes-base.postgres",
+        "credentials":{"postgres":{"id":"db"}},
+        "parameters":{"operation":"executeQuery","query":"SELECT $1::int",
+            "options":{"queryReplacement":"={{$json.id}}"}}
+    })
+}
+
+#[tokio::test]
+async fn concurrent_paths_keep_separate_run_indices_and_provenance() {
+    let mut flow = graph();
+    flow["nodes"][2]["executeOnce"] = json!(true);
+    let result = run(
+        &flow,
+        "Start",
+        &[json!({"x":1}), json!({"x":2})],
+        &HashMap::new(),
+        "42",
+    )
+    .await;
+    assert!(result.get("error").is_none());
+    assert_eq!(result["lastNodeExecuted"], "End");
+    let runs = &result["runData"]["End"];
+    assert_eq!(runs[0]["source"][0]["previousNode"], "Upper");
+    assert_eq!(runs[0]["executionIndex"], 2);
+    assert_eq!(runs[0]["data"]["main"][0].as_array().unwrap().len(), 1);
+    assert_eq!(runs[1]["source"][0]["previousNode"], "Lower");
+    assert_eq!(runs[1]["executionIndex"], 4);
+    assert_eq!(
+        runs[1]["data"]["main"][0][1],
+        json!({"json":{"x":2},"pairedItem":{"item":1}})
+    );
+    flow["settings"] = json!({"executionOrder":"v0"});
+    let result = run(&flow, "Start", &[json!({})], &HashMap::new(), "43").await;
+    assert_eq!(
+        result["runData"]["End"][0]["source"][0]["previousNode"],
+        "Lower"
+    );
+    assert_eq!(result["runData"]["End"][0]["executionIndex"], 3);
+}
+
+#[tokio::test]
+async fn fail_fast_keeps_completed_runs_and_records_failing_node() {
+    let mut flow = graph();
+    flow["nodes"][3] = postgres();
+    let result = run(&flow, "Start", &[json!({"id":1})], &HashMap::new(), "42").await;
+    assert_eq!(result["runData"]["Upper"][0]["executionStatus"], "success");
+    assert_eq!(result["runData"]["End"][0]["executionStatus"], "error");
+    assert!(result["runData"].get("Lower").is_none());
+    assert_eq!(result["error"]["node"]["name"], "End");
+    assert_eq!(result["error"]["message"], "Postgres credential not found");
+    assert_eq!(result["runData"]["End"][0]["error"], result["error"]);
+}
+
+#[tokio::test]
+async fn disabled_sql_passes_through_without_credentials() {
+    let mut flow = graph();
+    flow["nodes"][3] = json!({"name":"End","type":"n8n-nodes-base.postgres","disabled":true});
+    let result = run(&flow, "Start", &[json!({"id":1})], &HashMap::new(), "1").await;
+    assert_eq!(
+        result["runData"]["End"][1]["data"]["main"][0][0]["json"],
+        json!({"id":1})
+    );
+}
+
+#[test]
+fn rejects_cycles_dangling_links_duplicates_and_unknown_operations() {
+    let mut flow = graph();
+    flow["connections"]["End"] = json!({"main":[[{"node":"Lower","type":"main","index":0}]]});
+    assert!(validate(&flow).unwrap_err().contains("cycle"));
+    flow["connections"]["End"]["main"][0][0]["node"] = json!("missing");
+    assert!(validate(&flow).is_err());
+    let mut flow = graph();
+    flow["nodes"][1]["name"] = json!("Upper");
+    assert!(validate(&flow).is_err());
+    let mut flow = graph();
+    flow["nodes"][3]["type"] = json!("n8n-nodes-base.code");
+    assert!(validate(&flow).is_err());
+    flow["nodes"][3] = postgres();
+    flow["nodes"][3]["parameters"]["operation"] = json!("insert");
+    assert!(validate(&flow).is_err());
+}
+
+#[test]
+fn rejects_path_explosion_before_work_starts() {
+    let mut flow = json!({"nodes":[],"connections":{}});
+    for i in 0..16 {
+        flow["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":i.to_string(),"type":"n8n-nodes-base.noOp"}));
+        if i < 14 {
+            flow["connections"][i.to_string()] = json!({"main":[[
+                {"type":"main","index":0,"node":(i+1).to_string()},
+                {"type":"main","index":0,"node":(i+2).to_string()}
+            ]]});
+        }
+    }
+    assert!(validate(&flow).unwrap_err().contains("512"));
+}
+
+#[test]
+fn supports_sql_only_but_no_direct_sql_interpolation() {
+    let mut flow = json!({"nodes":[postgres()],"connections":{}});
+    validate(&flow).unwrap();
+    flow["nodes"][0]["parameters"]["query"] = json!("=SELECT '{{ $json.payload }}'");
+    assert!(validate(&flow).is_err());
+}
+
+#[test]
+fn prepared_values_preserve_types_punctuation_and_null_positions() {
+    let ctx = Context {
+        broker: &crate::tasks::Broker::for_tests(),
+        workflow: &graph(),
+        credentials: &HashMap::new(),
+        execution_id: "77",
+        workflows: &crate::engine::NoWorkflows,
+        depth: 0,
+        lineage: None,
+    };
+    let input = json!({"body":{"ids":[7],"user.name":"O'Reilly, '); DROP TABLE example; --"},"备注":"","flag":true});
+    let params = params::Parameters::parse(&json!(
+        "={{ [$json.body.ids[0], $json.body['user.name'], $json.missing, $json.备注, $json.flag, $itemIndex, $execution.id, $workflow.id, $workflow.name, null, \"a,b\"] }}"
+    )).unwrap();
+    let values = params.bind(&ctx, &[&input], true).unwrap();
+    assert_eq!(
+        json!(values),
+        json!([[
+            7,
+            "O'Reilly, '); DROP TABLE example; --",
+            null,
+            null,
+            true,
+            0,
+            "77",
+            "flow-1",
+            "Branch",
+            null,
+            "a,b"
+        ]])
+    );
+    for variant in [
+        json!("={{$json.flag}}, {{ $json.body.ids[0] }}"),
+        json!(["={{ $json.flag }}", "={{ $json.body.ids[0] }}"]),
+        json!("={{ [$json.flag, $json.body.ids[0]] }}"),
+    ] {
+        let values = params::Parameters::parse(&variant)
+            .unwrap()
+            .bind(&ctx, &[&input], false)
+            .unwrap();
+        assert_eq!(json!(values), json!([[true, 7]]));
+    }
+}
+
+#[test]
+fn unsupported_javascript_and_unbalanced_expressions_fail_at_validation() {
+    for expr in [
+        "={{ $env.PASSWORD }}",
+        "={{ process.exit() }}",
+        "={{ $json.x() }}",
+        "{{ $json.x }",
+        "={{ $json.a }}hello{{ $env.SECRET }}",
+    ] {
+        assert!(params::Parameters::parse(&json!(expr)).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn manual_example_maps_input_to_two_bound_values_at_both_nodes() {
+    let workflow: Value = serde_json::from_str(include_str!("../../examples/manual.json")).unwrap();
+    validate(&workflow).unwrap();
+    let ctx = Context {
+        broker: &crate::tasks::Broker::for_tests(),
+        workflow: &workflow,
+        credentials: &HashMap::new(),
+        execution_id: "1",
+        workflows: &crate::engine::NoWorkflows,
+        depth: 0,
+        lineage: None,
+    };
+    for node in &workflow["nodes"].as_array().unwrap()[1..] {
+        let params =
+            params::Parameters::parse(&node["parameters"]["options"]["queryReplacement"]).unwrap();
+        let a = json!({"event_id":"A","message":"测试,\n'{{ $json.x }}'"});
+        let b = json!({"event_id":"B","message":"second"});
+        let bound = params.bind(&ctx, &[&a, &b], false).unwrap();
+        assert_eq!(json!(bound), json!([["A", a["message"]], ["B", "second"]]));
+    }
+}
+
+#[test]
+fn guardrails_reject_unsupported_configuration_and_oversized_batches() {
+    let mut flow = json!({"nodes":[postgres()],"connections":{}});
+    flow["nodes"][0]["credentials"]["postgres"]["password"] = json!("inline");
+    assert!(validate(&flow).is_err());
+    flow["nodes"][0] = postgres();
+    flow["nodes"][0]["parameters"]["options"]["queryBatching"] = json!("bad");
+    assert!(validate(&flow).is_err());
+    flow["nodes"][0] = postgres();
+    // Retry policy is accepted, but only within the documented bounds.
+    flow["nodes"][0]["retryOnFail"] = json!(true);
+    flow["nodes"][0]["maxTries"] = json!(11);
+    assert!(validate(&flow).is_err());
+    flow["nodes"][0]["maxTries"] = json!(3);
+    flow["nodes"][0]["waitBetweenTries"] = json!(60_001);
+    assert!(validate(&flow).is_err());
+
+    let ctx = Context {
+        broker: &crate::tasks::Broker::for_tests(),
+        workflow: &flow,
+        credentials: &HashMap::new(),
+        execution_id: "1",
+        workflows: &crate::engine::NoWorkflows,
+        depth: 0,
+        lineage: None,
+    };
+    let params = params::Parameters::parse(&json!(vec![1; 256])).unwrap();
+    assert!(params.bind(&ctx, &vec![&Value::Null; 5000], false).is_err());
+    assert!(params::Parameters::parse(&json!(vec![0; 257])).is_err());
+}
+
+#[tokio::test]
+async fn invalid_start_and_non_object_items_never_run_a_node() {
+    for (start, items) in [
+        ("unknown", vec![json!({})]),
+        ("Start", vec![json!(true)]),
+        ("Start", vec![]),
+    ] {
+        let result = run(&graph(), start, &items, &HashMap::new(), "1").await;
+        assert!(result["error"]["message"].is_string());
+        assert_eq!(result["runData"], json!({}));
+    }
+}
+
+#[tokio::test]
+async fn explicit_credential_ids_never_fall_back_to_names() {
+    let mut node = postgres();
+    node["credentials"]["postgres"] = json!({"id":"deleted","name":"valid"});
+    assert_eq!(credential_ref(&node).unwrap(), ("deleted", true));
+    let workflow = json!({"nodes":[node],"connections":{}});
+    let credentials = HashMap::from([
+        (("postgres", "valid".to_owned(), false), json!({})),
+        (("postgres", "deleted".to_owned(), false), json!({})),
+    ]);
+    let result = run(&workflow, "End", &[json!({})], &credentials, "1").await;
+    assert_eq!(result["error"]["message"], "Postgres credential not found");
+    node["credentials"]["postgres"] = json!({"name":"valid"});
+    assert_eq!(credential_ref(&node).unwrap(), ("valid", false));
+    node["credentials"]["postgres"] = json!({"id":42,"name":"valid"});
+    assert!(credential_ref(&node).is_err());
+}
+
+#[tokio::test]
+#[ignore = "Uses PGUSER, PGDATABASE, PGPASSWORD for read-only Postgres queries"]
+async fn sql_pairing_and_empty_results_across_two_stages() {
+    let mut flow: Value = serde_json::from_str(include_str!("../../examples/manual.json")).unwrap();
+    let creds = HashMap::from([(
+        ("postgres", "RustFlow Demo".to_owned(), false),
+        crate::sqlnode::test_target(),
+    )]);
+    let input = [
+        json!({"event_id":"A-1","message":"hello, '{{ $json.untrusted }}'"}),
+        json!({"event_id":"B-2","message":"另一个"}),
+    ];
+    // Keep both nodes read-only so this test needs no setup or schema privileges.
+    flow["nodes"][2]["parameters"]["query"] =
+        json!("SELECT $1::text AS event_id, $2::text AS message, $3::int AS pos");
+    flow["nodes"][2]["parameters"]["options"]["queryReplacement"] =
+        json!("={{ [$json.event_id, $json.message, $itemIndex] }}");
+    let result = run(&flow, "Start", &input, &creds, "8").await;
+    assert!(result.get("error").is_none(), "{result}");
+    for (i, row) in input.iter().enumerate() {
+        let item = &result["runData"]["Write"][0]["data"]["main"][0][i];
+        assert_eq!(item["pairedItem"]["item"], i);
+        assert_eq!(item["json"]["pos"], i);
+        assert_eq!(item["json"]["message"], row["message"]);
+    }
+
+    flow["nodes"][1]["parameters"]["query"] =
+        json!("SELECT $1::text AS event_id, $2::text AS message WHERE false");
+    let result = run(&flow, "Start", &input, &creds, "9").await;
+    assert!(result.get("error").is_none(), "{result}");
+    assert_eq!(result["lastNodeExecuted"], "Read");
+    assert!(result["runData"]["Write"].is_null());
+
+    flow["nodes"][1]["alwaysOutputData"] = json!(true);
+    let result = run(&flow, "Start", &input, &creds, "10").await;
+    assert!(result.get("error").is_none(), "{result}");
+    assert_eq!(result["lastNodeExecuted"], "Write");
+    assert_eq!(
+        result["runData"]["Write"][0]["data"]["main"][0][0]["json"],
+        json!({"event_id":null,"message":null,"pos":0})
+    );
+}
+
+#[test]
+fn catalog_is_unique_and_its_defaults_can_be_compiled() {
+    let catalog = catalog();
+    let mut kinds = std::collections::HashSet::new();
+    for spec in catalog["data"].as_array().unwrap() {
+        let kind = spec["type"].as_str().unwrap();
+        assert!(kinds.insert(kind));
+        let mut node = json!({"name":"X","type":kind,"parameters":spec["defaults"]});
+        if let Some(key) = spec["credential"].as_str() {
+            node["credentials"][key] = json!({"id":"ref"});
+        }
+        validate(&json!({"nodes":[node],"connections":{}}))
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn raw_set_and_typed_nested_assignments() {
+    let flow = json!({"nodes":[
+        {"name":"A","type":"n8n-nodes-base.set","parameters":{"mode":"raw","jsonOutput":"={{ $json.body }}"}},
+        {"name":"B","type":"n8n-nodes-base.set","parameters":{"assignments":{"assignments":[{"name":"x.n","type":"number","value":"={{ $json.amount }}"}]}}}
+    ],"connections":{"A":{"main":[[{"type":"main","node":"B","index":0}]]}}});
+    let r = run(
+        &flow,
+        "A",
+        &[json!({"body":{"amount":"17"}})],
+        &HashMap::new(),
+        "42",
+    )
+    .await;
+    assert_eq!(
+        r["runData"]["B"][0]["data"]["main"][0][0]["json"],
+        json!({"x":{"n":17.0}})
+    );
+}
+
+#[test]
+fn field_bindings_cannot_shift_conditions() {
+    assert_eq!(
+        params::Parameters::fields(&[json!("={{ [$json.left, $json.right] }}")])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+// A missing SQL credential gives deterministic failures without launching a runner.
+fn failing_node(options: Value) -> Value {
+    let mut node = postgres();
+    node["name"] = json!("Script");
+    for (key, value) in options.as_object().unwrap() {
+        node[key] = value.clone();
+    }
+    node
+}
+
+#[tokio::test]
+async fn retry_on_fail_runs_the_node_until_max_tries_and_stops() {
+    let flow = json!({
+        "nodes":[
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            failing_node(json!({"retryOnFail":true,"maxTries":3,"waitBetweenTries":0}))
+        ],
+        "connections":{"Start":{"main":[[{"node":"Script","type":"main","index":0}]]}}
+    });
+    let result = run(&flow, "Start", &[json!({})], &HashMap::new(), "50").await;
+    assert_eq!(result["runData"]["Script"][0]["tries"], 3);
+    assert_eq!(result["runData"]["Script"][0]["executionStatus"], "error");
+    assert!(!result["error"]["message"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn continue_error_output_feeds_the_second_port_instead_of_failing_the_run() {
+    let flow = json!({
+        "nodes":[
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            failing_node(json!({"onError":"continueErrorOutput"})),
+            {"name":"Handle","type":"n8n-nodes-base.noOp"}
+        ],
+        "connections":{
+            "Start":{"main":[[{"node":"Script","type":"main","index":0}]]},
+            "Script":{"main":[null,[{"node":"Handle","type":"main","index":0}]]}
+        }
+    });
+    let result = run(&flow, "Start", &[json!({})], &HashMap::new(), "51").await;
+    assert!(result.get("error").is_none(), "{result}");
+    assert_eq!(result["lastNodeExecuted"], "Handle");
+    assert_eq!(result["runData"]["Script"][0]["executionStatus"], "error");
+    assert!(
+        result["runData"]["Script"][0]["data"]["main"][0]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let delivered = &result["runData"]["Handle"][0]["data"]["main"][0][0]["json"]["error"];
+    assert_eq!(delivered["name"], "NodeOperationError");
+    assert!(!delivered["message"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn error_branch_without_policy_is_rejected_at_admission() {
+    let flow = json!({
+        "nodes":[
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            failing_node(json!({}))
+        ],
+        "connections":{
+            "Start":{"main":[[{"node":"Script","type":"main","index":0}]]},
+            "Script":{"main":[[],[{"node":"Start","type":"main","index":0}]]}
+        }
+    });
+    assert!(validate(&flow).is_err_and(|e| e.contains("unsupported output port")));
+}
+
+// --- Execute Sub-workflow (n8n-nodes-base.executeWorkflow) -------------------
+
+fn child_flow(input_source: Value, field: &str, kind: &str) -> Value {
+    json!({
+        "id":"child-1","name":"Child",
+        "nodes":[
+            {"name":"When Called","type":"n8n-nodes-base.executeWorkflowTrigger",
+             "parameters":input_source},
+            {"name":"Work","type":"n8n-nodes-base.set","parameters":{"mode":"manual",
+             "assignments":{"assignments":[{"name":field,"type":kind,
+                "value":format!("={{{{ $json.{field} }}}}")}]}}}
+        ],
+        "connections":{"When Called":{"main":[[{"node":"Work","type":"main","index":0}]]}}
+    })
+}
+
+fn parent_of(child: Value, parameters: Value) -> Value {
+    let mut node = json!({"name":"Sub","type":"n8n-nodes-base.executeWorkflow",
+        "parameters":parameters});
+    node["parameters"]["source"] = json!("parameter");
+    node["parameters"]["workflowJson"] = child;
+    json!({
+        "id":"parent-1","name":"Parent",
+        "nodes":[
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            node,
+            {"name":"After","type":"n8n-nodes-base.noOp"}
+        ],
+        "connections":{
+            "Start":{"main":[[{"node":"Sub","type":"main","index":0}]]},
+            "Sub":{"main":[[{"node":"After","type":"main","index":0}]]}
+        }
+    })
+}
+
+#[tokio::test]
+async fn sub_workflow_runs_its_trigger_and_returns_the_last_node_output() {
+    let flow = parent_of(
+        child_flow(json!({"inputSource":"passthrough"}), "n", "number"),
+        json!({"mode":"once"}),
+    );
+    let result = run(&flow, "Start", &[json!({"n":3})], &HashMap::new(), "60").await;
+    assert!(result.get("error").is_none(), "{result}");
+    let out = &result["runData"]["Sub"][0]["data"]["main"][0];
+    assert_eq!(out[0]["json"]["n"], 3);
+    assert_eq!(out[0]["metadata"]["subExecution"]["workflowId"], "inline");
+    assert_eq!(out[0]["pairedItem"]["item"], 0);
+    assert_eq!(result["lastNodeExecuted"], "After");
+}
+
+#[tokio::test]
+async fn sub_workflow_input_mapping_is_evaluated_per_item() {
+    let flow = parent_of(
+        child_flow(
+            json!({"inputSource":"workflowInputs","workflowInputs":{"values":[
+                {"name":"amount","type":"number"}
+            ]}}),
+            "amount",
+            "number",
+        ),
+        json!({"mode":"once","workflowInputs":{"mappingMode":"defineBelow",
+            "value":{"amount":"={{ $json.price }}"}}}),
+    );
+    let result = run(
+        &flow,
+        "Start",
+        &[json!({"price":10}), json!({"price":20})],
+        &HashMap::new(),
+        "61",
+    )
+    .await;
+    assert!(result.get("error").is_none(), "{result}");
+    let out = result["runData"]["Sub"][0]["data"]["main"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["json"]["amount"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(out, vec![json!(10), json!(20)]);
+}
+
+#[tokio::test]
+async fn sub_workflow_each_mode_calls_the_child_once_per_item() {
+    let flow = parent_of(
+        child_flow(json!({"inputSource":"passthrough"}), "id", "string"),
+        json!({"mode":"each"}),
+    );
+    let result = run(
+        &flow,
+        "Start",
+        &[json!({"id":"a"}), json!({"id":"b"})],
+        &HashMap::new(),
+        "62",
+    )
+    .await;
+    assert!(result.get("error").is_none(), "{result}");
+    let out = result["runData"]["Sub"][0]["data"]["main"][0]
+        .as_array()
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[1]["json"]["id"], "b");
+    assert_eq!(out[1]["pairedItem"]["item"], 1);
+}
+
+#[tokio::test]
+async fn sub_workflows_need_a_trigger_and_stop_at_the_nesting_limit() {
+    let headless = json!({"nodes":[{"name":"Only","type":"n8n-nodes-base.noOp"}],
+        "connections":{}});
+    let result = run(
+        &parent_of(headless, json!({"mode":"once"})),
+        "Start",
+        &[json!({})],
+        &HashMap::new(),
+        "63",
+    )
+    .await;
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("executeWorkflowTrigger")
+    );
+
+    // Each wrapper adds one level; deeper than MAX_SUBFLOW_DEPTH is refused
+    // instead of recursing until the worker dies.
+    let wrap = |inner: Value| {
+        json!({
+            "nodes":[
+                {"name":"When Called","type":"n8n-nodes-base.executeWorkflowTrigger",
+                 "parameters":{"inputSource":"passthrough"}},
+                {"name":"Sub","type":"n8n-nodes-base.executeWorkflow",
+                 "parameters":{"source":"parameter","mode":"once","workflowJson":inner}}
+            ],
+            "connections":{"When Called":{"main":[[{"node":"Sub","type":"main","index":0}]]}}
+        })
+    };
+    let mut nested = child_flow(json!({"inputSource":"passthrough"}), "n", "number");
+    for _ in 0..6 {
+        nested = wrap(nested);
+    }
+    let result = run(
+        &nested,
+        "When Called",
+        &[json!({"n":1})],
+        &HashMap::new(),
+        "64",
+    )
+    .await;
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("nesting"),
+        "{result}"
+    );
+
+    // Three levels must still run, so the guard is not simply always-on.
+    let mut shallow = child_flow(json!({"inputSource":"passthrough"}), "n", "number");
+    for _ in 0..3 {
+        shallow = wrap(shallow);
+    }
+    let result = run(
+        &shallow,
+        "When Called",
+        &[json!({"n":7})],
+        &HashMap::new(),
+        "65",
+    )
+    .await;
+    assert!(result.get("error").is_none(), "{result}");
+    assert_eq!(
+        result["runData"]["Sub"][0]["data"]["main"][0][0]["json"]["n"],
+        7
+    );
+}
+
+#[tokio::test]
+async fn successful_node_leaves_error_output_empty() {
+    let mut flow = graph();
+    flow["nodes"][1]["onError"] = json!("continueErrorOutput");
+    flow["connections"]["Lower"]["main"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([{"node":"Upper","type":"main","index":0}]));
+    let result = run(&flow, "Start", &[json!({"x":3})], &HashMap::new(), "80").await;
+    assert!(result.get("error").is_none(), "{result}");
+    assert_eq!(result["runData"]["Upper"].as_array().unwrap().len(), 1);
+    assert_eq!(result["runData"]["Lower"][0]["data"]["main"][1], json!([]));
+    assert_eq!(result["runData"]["End"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn regular_continuation_preserves_the_input_batch() {
+    for flag in [
+        json!({"continueOnFail":true}),
+        json!({"onError":"continueRegularOutput"}),
+    ] {
+        let flow = json!({
+            "nodes":[{"name":"Start","type":"n8n-nodes-base.manualTrigger"},failing_node(flag),
+                     {"name":"Next","type":"n8n-nodes-base.noOp"}],
+            "connections":{"Start":{"main":[[{"node":"Script","type":"main","index":0}]]},
+                     "Script":{"main":[[{"node":"Next","type":"main","index":0}]]}}
+        });
+        let result = run(
+            &flow,
+            "Start",
+            &[json!({"a":1}), json!({"a":2})],
+            &HashMap::new(),
+            "81",
+        )
+        .await;
+        assert!(result.get("error").is_none(), "{result}");
+        assert_eq!(
+            result["runData"]["Next"][0]["data"]["main"][0][1]["json"],
+            json!({"a":2})
+        );
+    }
+}
+
+#[tokio::test]
+async fn each_mode_binds_original_index_and_preserves_explicit_mapping() {
+    let child = child_flow(json!({"inputSource":"passthrough"}), "index", "number");
+    let mut flow = parent_of(
+        child,
+        json!({"mode":"each","workflowInputs":{"value":{"index":"={{ $itemIndex }}"}}}),
+    );
+    let rows = [json!({"a":21}), json!({"a":22})];
+    let result = run(&flow, "Start", &rows, &HashMap::new(), "82").await;
+    assert!(result.get("error").is_none(), "{result}");
+    let out = &result["runData"]["After"][0]["data"]["main"][0];
+    assert_eq!(out[0]["json"]["index"], 0);
+    assert_eq!(out[1]["json"]["index"], 1);
+    flow["nodes"][1]["parameters"]["options"] = json!({"waitForSubWorkflow":false});
+    let result = run(&flow, "Start", &rows, &HashMap::new(), "83").await;
+    assert_eq!(
+        result["runData"]["After"][0]["data"]["main"][0][1]["json"],
+        rows[1]
+    );
+    flow["nodes"][1]["parameters"]["workflowInputs"]["value"] = json!([]);
+    assert!(validate(&flow).is_err());
+}

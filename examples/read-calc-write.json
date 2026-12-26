@@ -1,0 +1,25 @@
+{
+  "name": "Read · Calc · Write",
+  "nodes": [
+    {"name":"Start","type":"n8n-nodes-base.manualTrigger","typeVersion":1,"position":[0,0],"parameters":{}},
+    {"name":"Read","type":"n8n-nodes-base.postgres","typeVersion":2.6,"position":[240,0],
+     "credentials":{"postgres":{"name":"RustFlow Demo"}},
+     "parameters":{"operation":"executeQuery",
+       "query":"SELECT id, price, qty FROM rf_t_items ORDER BY id",
+       "options":{"queryBatching":"transaction"}}},
+    {"name":"Calc","type":"n8n-nodes-base.code","typeVersion":2,"position":[480,0],
+     "parameters":{"language":"javaScript","mode":"runOnceForAllItems",
+       "jsCode":"const rows = $input.all().map(i => i.json);\nlet total = 0;\nfor (const r of rows) total += Number(r.price) * Number(r.qty);\nreturn [{ json: { batch: 'demo', rows: rows.length,\n                  total: Number(total.toFixed(2)),\n                  avg: Number((total / rows.length).toFixed(2)) } }];"}},
+    {"name":"Write","type":"n8n-nodes-base.postgres","typeVersion":2.6,"position":[720,0],
+     "credentials":{"postgres":{"name":"RustFlow Demo"}},
+     "parameters":{"operation":"executeQuery",
+       "query":"INSERT INTO rf_t_totals(batch, rows, total, avg) VALUES ($1::text, $2::int, $3::numeric, $4::numeric) ON CONFLICT (batch) DO UPDATE SET rows = EXCLUDED.rows, total = EXCLUDED.total, avg = EXCLUDED.avg RETURNING batch, rows, total, avg",
+       "options":{"queryReplacement":"={{ [$json.batch, $json.rows, $json.total, $json.avg] }}","queryBatching":"transaction"}}}
+  ],
+  "connections":{
+    "Start":{"main":[[{"node":"Read","type":"main","index":0}]]},
+    "Read":{"main":[[{"node":"Calc","type":"main","index":0}]]},
+    "Calc":{"main":[[{"node":"Write","type":"main","index":0}]]}
+  },
+  "settings":{"executionOrder":"v1"}
+}

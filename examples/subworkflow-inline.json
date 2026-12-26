@@ -1,0 +1,63 @@
+{
+  "name": "Sub-workflow (inline)",
+  "nodes": [
+    {
+      "name": "Start",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 0],
+      "parameters": {}
+    },
+    {
+      "name": "Call Child",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [250, 0],
+      "parameters": {
+        "source": "parameter",
+        "mode": "each",
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": { "amount": "={{ $json.amount }}" }
+        },
+        "workflowJson": {
+          "name": "Child",
+          "nodes": [
+            {
+              "name": "When Called",
+              "type": "n8n-nodes-base.executeWorkflowTrigger",
+              "typeVersion": 1,
+              "position": [0, 0],
+              "parameters": {
+                "inputSource": "workflowInputs",
+                "workflowInputs": { "values": [{ "name": "amount", "type": "number" }] }
+              }
+            },
+            {
+              "name": "Double",
+              "type": "n8n-nodes-base.set",
+              "typeVersion": 3,
+              "position": [250, 0],
+              "parameters": {
+                "mode": "manual",
+                "assignments": {
+                  "assignments": [
+                    { "name": "amount", "type": "number", "value": "={{ $json.amount }}" }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "When Called": { "main": [[{ "node": "Double", "type": "main", "index": 0 }]] }
+          },
+          "settings": {}
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Start": { "main": [[{ "node": "Call Child", "type": "main", "index": 0 }]] }
+  },
+  "settings": {}
+}

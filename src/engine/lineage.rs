@@ -282,7 +282,15 @@ fn trace_targets<'a>(
             continue;
         }
 
-        for parent in paired_parents(row)? {
+        for parent in {
+            // 没有 pairedItem 的行是溯源终点（例如手写 code 节点返回的裸 item），
+            // 不是执行错误：少一条可追的路径而已。
+            match paired_parents(row) {
+                Ok(parents) => parents,
+                Err(e) if e == "pairedItem is missing" => continue,
+                Err(e) => return Err(e),
+            }
+        } {
             let source = source_for(task, parent.input)?;
             let node = source
                 .get("previousNode")

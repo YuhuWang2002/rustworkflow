@@ -29,7 +29,7 @@
 | `httpRequest` 50.3% | ⚠️ **不可用** | `src/engine/nodes/http.rs` 直接拒绝 `sendHeaders` / `sendQuery` / 任何 `authentication` / 任何凭据，只能"无认证静态 URL" |
 | `if` 45.1% | ✅ | 两个输出端口 |
 | `webhook` 18.1% | ✅ | 白名单请求头、三种响应模式 |
-| `merge` 19.6% | ✅ 0.8.0 | append / chooseBranch / combineByFields / combineByPosition / combineAll（2–4 输入端口，等齐所有分支再执行，`pairedItem` 溯源延续） |
+| `merge` 19.6% | ✅ 0.8.0 | `append` / `chooseBranch` / `combine`（`mergeByFields`、`mergeByPosition`、`multiplex`）+ 五种 `joinMode`、`outputDataFrom`、`multipleMatches`、`clashHandling`（2–10 输入端口，等齐所有分支再执行，`pairedItem` 溯源延续） |
 | `agent` 33.9% / `lmChatOpenAi` 23.6% | ❌ | 无 |
 | `googleSheets` 33% / `gmail` 20.5% / `slack` 14.9% | ❌ | 无，且不建议自己写（见下） |
 | `filter` / `sort` / `aggregate` / `limit` / `removeDuplicates` / `splitOut` | ✅ 0.8.0 | Transform 六件套，纯 JSON 变换，参数形状对齐 n8n 导出格式（`nodes-base/nodes/Transform/`） |
@@ -48,7 +48,7 @@
 
 1. **Transform 六件套** ✅：`filter`、`sort`、`aggregate`、`limit`、`removeDuplicates`、`splitOut`（`src/engine/nodes/data.rs`）。
 2. **`switch`** ✅：if 的多路版本（n8n 里按规则集输出 N 路），端口数由规则数决定；引擎新增 `NodeSpec::outputs_of` 动态端口。
-3. **显式 `merge`** ✅：`append` / `chooseBranch` / `combineByFields` / `combineByPosition` / `combineAll`，引擎新增 `inputs_of` + `join_inputs`（等齐所有输入再执行），`pairedItem` 溯源延续（`src/engine/nodes/flow.rs`）。
+3. **显式 `merge`** ✅：`append` / `chooseBranch` / `combine`（`mergeByFields` / `mergeByPosition` / `multiplex`，五种 `joinMode`、`outputDataFrom`、`multipleMatches`、`clashHandling`），引擎新增 `inputs_of` + `join_inputs`（等齐所有输入再执行），`pairedItem` 溯源延续（`src/engine/nodes/flow.rs`，参数对照见 `docs/nodes-flow.md`）。
 4. **`wait`** ⚠️ 部分：秒级/到时间点的阻塞等待（上限 30 秒）已实现；"超过则落 `wait_till` 由 scheduler 唤醒"暂缓，与已有 `rf_executions.wait_till` 列对齐后再补。
 5. **`splitInBatches`** ❌：分批，依赖 4 的唤醒机制，随完整版一起做。
 6. **`executeWorkflow`** ✅：已在 0.7 之前完成（子流程调用，递归深度与执行预算有上限）。

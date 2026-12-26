@@ -1361,7 +1361,7 @@ async fn remove_duplicates_keeps_first_and_drops_consecutive() {
 }
 
 #[tokio::test]
-async fn split_out_explodes_arrays_objects_and_carries_other_fields() {
+async fn split_out_follows_n8n_destination_and_missing_field_rules() {
     let split = |parameters: Value| {
         p0_flow(
             json!([
@@ -1384,14 +1384,50 @@ async fn split_out_explodes_arrays_objects_and_carries_other_fields() {
     assert_eq!(rows[0]["json"], json!({"value":1}));
     assert_eq!(rows[2]["pairedItem"]["item"], 0);
 
+    // 对象字段取 Object.values；destinationFieldName 在 options 里（新版 n8n 的位置）
     let rows = node_rows(
-        &split(json!({"fieldToSplitOut":"map","include":"allOtherFields","destinationFieldName":"value"})),
+        &split(json!({"fieldToSplitOut":"map","include":"allOtherFields","options":{"destinationFieldName":"value"}})),
         "S",
         &[json!({"map":{"a":1,"b":2},"tag":"t"})],
     ).await;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["json"], json!({"key":"a","value":1,"tag":"t"}));
-    assert_eq!(rows[1]["json"], json!({"key":"b","value":2,"tag":"t"}));
+    assert_eq!(rows[0]["json"], json!({"value":1,"tag":"t"}));
+    assert_eq!(rows[1]["json"], json!({"value":2,"tag":"t"}));
+
+    // destinationFieldName 为空且元素是对象：元素字段并进 item
+    let rows = node_rows(
+        &split(json!({"fieldToSplitOut":"rows","include":"noOtherFields","options":{"destinationFieldName":""}})),
+        "S",
+        &[json!({"rows":[{"a":1},{"b":2}]})],
+    ).await;
+    assert_eq!(rows[0]["json"], json!({"a":1}));
+    assert_eq!(rows[1]["json"], json!({"b":2}));
+
+    // 没有 destinationFieldName 时字段名等于 fieldToSplitOut
+    let rows = node_rows(
+        &split(json!({"fieldToSplitOut":"items","include":"noOtherFields"})),
+        "S",
+        &[json!({"items":[7]})],
+    )
+    .await;
+    assert_eq!(rows[0]["json"], json!({"items":7}));
+
+    // selectedOtherFields 只携带指定字段
+    let rows = node_rows(
+        &split(json!({"fieldToSplitOut":"items","include":"selectedOtherFields","fieldsToInclude":"tag,skip","options":{"destinationFieldName":"v"}})),
+        "S",
+        &[json!({"items":[1],"tag":"t","other":9})],
+    ).await;
+    assert_eq!(rows[0]["json"], json!({"v":1,"tag":"t"}));
+
+    // 字段缺失：n8n 产出 0 条，不报错
+    let rows = node_rows(
+        &split(json!({"fieldToSplitOut":"nope","include":"noOtherFields"})),
+        "S",
+        &[json!({"items":[1]})],
+    )
+    .await;
+    assert!(rows.is_empty(), "{rows:?}");
 }
 
 #[tokio::test]
@@ -1560,11 +1596,328 @@ fn p0_nodes_reject_unsupported_modes_at_admission() {
         .is_err()
     );
     assert!(validate(&flow("n8n-nodes-base.switch", json!({"mode":"expression"}))).is_err());
+    // append 现在按 n8n v1 放宽到 2..=10，11 个输入仍拒绝
     assert!(
         validate(&flow(
             "n8n-nodes-base.merge",
-            json!({"mode":"append","numberInputs":6})
+            json!({"mode":"append","numberInputs":11})
         ))
         .is_err()
+    );
+    // combine 只有三种 combinationMode，5 个 input1 之外的值拒绝
+    assert!(
+        validate(&flow(
+            "n8n-nodes-base.merge",
+            json!({"mode":"combine","combinationMode":"mergeBySql"})
+        ))
+        .is_err()
+    );
+    assert!(
+        validate(&flow(
+            "n8n-nodes-base.merge",
+            json!({"mode":"combine","options":{"clashHandling":{"values":{"resolveClash":"addSuffix"}}}})
+        ))
+        .is_err()
+    );
+    // errorObject 是 n8n 支持但我们显式拒绝的类型，不能静默回落成 errorMessage
+    assert!(
+        validate(&flow(
+            "n8n-nodes-base.stopAndError",
+            json!({"errorType":"errorObject","errorObject":"={{ { \"x\": 1 } }}"})
+        ))
+        .is_err()
+    );
+    assert!(validate(&flow("n8n-nodes-base.wait", json!({"resume":"form"}))).is_err());
+}
+
+/// 两条输入分支的 merge 夹具：Start 单条 {left:[...], right:[...]}，两侧各用一个
+/// `splitOut`（destinationFieldName 为空 → 对象元素字段并进 item）铺成两路数据。
+fn merge_fixture(parameters: Value) -> Value {
+    p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Left","type":"n8n-nodes-base.splitOut","position":[200,0],"parameters":{
+                "fieldToSplitOut":"left","include":"noOtherFields","options":{"destinationFieldName":""}
+            }},
+            {"name":"Right","type":"n8n-nodes-base.splitOut","position":[200,200],"parameters":{
+                "fieldToSplitOut":"right","include":"noOtherFields","options":{"destinationFieldName":""}
+            }},
+            {"name":"Merge","type":"n8n-nodes-base.merge","parameters":parameters},
+            {"name":"End","type":"n8n-nodes-base.noOp"}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"Left","type":"main","index":0},{"node":"Right","type":"main","index":0}]]},
+            "Left":{"main":[[{"node":"Merge","type":"main","index":0}]]},
+            "Right":{"main":[[{"node":"Merge","type":"main","index":1}]]},
+            "Merge":{"main":[[{"node":"End","type":"main","index":0}]]}
+        }),
+    )
+}
+
+/// 给两侧各喂一组数据：`one` 走 input 1，`two` 走 input 2。
+async fn node_rows2(flow: &Value, node: &str, one: &[Value], two: &[Value]) -> Vec<Value> {
+    node_rows(flow, node, &[json!({"left":one,"right":two})]).await
+}
+
+#[tokio::test]
+async fn merge_by_fields_supports_join_modes_and_field_pairs() {
+    // mergeByFields.values 允许两侧字段名不同：左 name / 右 who
+    let flow = merge_fixture(json!({
+        "mode":"combine",
+        "combinationMode":"mergeByFields",
+        "mergeByFields":{"values":[{"field1":"name","field2":"who"}]},
+        "joinMode":"keepMatches",
+        "options":{"multipleMatches":"all"}
+    }));
+    let one = [
+        json!({"name":"a","n":1}),
+        json!({"name":"b","n":2}),
+        json!({"name":"c","n":3}),
+    ];
+    let two = [
+        json!({"who":"b","w":20}),
+        json!({"who":"b","w":21}),
+        json!({"who":"z","w":9}),
+    ];
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["json"], json!({"name":"b","n":2,"who":"b","w":20}));
+    assert_eq!(rows[1]["json"], json!({"name":"b","n":2,"who":"b","w":21}));
+
+    // multipleMatches: first 只留一条
+    let flow = merge_fixture(json!({
+        "mode":"combine","combinationMode":"mergeByFields",
+        "mergeByFields":{"values":[{"field1":"name","field2":"who"}]},
+        "options":{"multipleMatches":"first"}
+    }));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["json"]["w"], 20);
+
+    // keepEverything：匹配的合并，不匹配的两侧都留
+    let flow = merge_fixture(json!({
+        "mode":"combine","combinationMode":"mergeByFields",
+        "mergeByFields":{"values":[{"field1":"name","field2":"who"}]},
+        "joinMode":"keepEverything"
+    }));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 5, "{rows:?}");
+
+    // keepNonMatches + outputDataFrom=both：带 _source 标记
+    let flow = merge_fixture(json!({
+        "mode":"combine","combinationMode":"mergeByFields",
+        "mergeByFields":{"values":[{"field1":"name","field2":"who"}]},
+        "joinMode":"keepNonMatches","outputDataFrom":"both"
+    }));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0]["json"]["_source"], "input1");
+    assert_eq!(rows[0]["json"]["name"], "a");
+    assert_eq!(rows.last().unwrap()["json"]["_source"], "input2");
+
+    // enrichInput2：匹配项 + 输入 2 的漏项；冲突时默认偏向输入 1
+    let flow = merge_fixture(json!({
+        "mode":"combine","combinationMode":"mergeByFields",
+        "mergeByFields":{"values":[{"field1":"name","field2":"who"}]},
+        "joinMode":"enrichInput2","options":{"multipleMatches":"first"}
+    }));
+    let rows = node_rows2(
+        &flow,
+        "Merge",
+        &[json!({"name":"b","n":2})],
+        &[json!({"who":"b","n":99,"w":20}), json!({"who":"z","w":9})],
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["json"], json!({"name":"b","n":2,"who":"b","w":20}));
+    assert_eq!(rows[1]["json"], json!({"who":"z","w":9}));
+
+    // outputDataFrom=input1：输出输入 1 的原样数据
+    let flow = merge_fixture(json!({
+        "mode":"combine","combinationMode":"mergeByFields",
+        "mergeByFields":{"values":[{"field1":"name","field2":"who"}]},
+        "outputDataFrom":"input1","options":{"multipleMatches":"first"}
+    }));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows[0]["json"], json!({"name":"b","n":2}));
+
+    // 一侧为空：keepMatches 无输出，keepEverything 吐出有数据的那侧
+    let flow = merge_fixture(json!({
+        "mode":"combine","combinationMode":"mergeByFields",
+        "mergeByFields":{"values":[{"field1":"name","field2":"who"}]},
+        "joinMode":"keepMatches"
+    }));
+    let rows = node_rows2(&flow, "Merge", &[json!({"name":"a"})], &[]).await;
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[tokio::test]
+async fn merge_by_position_multiplex_and_choose_branch() {
+    let one = [json!({"a":1}), json!({"a":2}), json!({"a":3})];
+    let two = [json!({"b":1}), json!({"b":2})];
+
+    let flow = merge_fixture(json!({"mode":"combine","combinationMode":"mergeByPosition"}));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["json"], json!({"a":1,"b":1}));
+
+    let flow = merge_fixture(json!({
+        "mode":"combine","combinationMode":"mergeByPosition","options":{"includeUnpaired":true}
+    }));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2]["json"], json!({"a":3}));
+
+    let flow = merge_fixture(json!({"mode":"combine","combinationMode":"multiplex"}));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 6);
+
+    // chooseBranch 输出所选分支的全部 item（n8n 直接返回该端口的数据）
+    let flow = merge_fixture(json!({"mode":"chooseBranch","output":"input2"}));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["json"], json!({"b":1}));
+    let flow = merge_fixture(json!({"mode":"chooseBranch"}));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["json"], json!({"a":1}));
+    // output=empty 输出一条空 item
+    let flow = merge_fixture(json!({"mode":"chooseBranch","output":"empty"}));
+    let rows = node_rows2(&flow, "Merge", &one, &two).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["json"], json!({}));
+}
+
+#[tokio::test]
+async fn remove_duplicates_honours_compare_modes() {
+    let dedupe = |parameters: Value| {
+        p0_flow(
+            json!([
+                {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                {"name":"D","type":"n8n-nodes-base.removeDuplicates","parameters":parameters},
+                {"name":"End","type":"n8n-nodes-base.noOp"}
+            ]),
+            json!({
+                "Start":{"main":[[{"node":"D","type":"main","index":0}]]},
+                "D":{"main":[[{"node":"End","type":"main","index":0}]]}
+            }),
+        )
+    };
+    let input = [
+        json!({"v":1,"tag":"a"}),
+        json!({"v":1,"tag":"b"}),
+        json!({"v":2,"tag":"a"}),
+    ];
+    // v2 默认 operation 就是 removeDuplicateInputItems
+    let rows = node_rows(
+        &dedupe(json!({"compare":"selectedFields","fieldsToCompare":"v"})),
+        "D",
+        &input,
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["pairedItem"]["item"], 0);
+    assert_eq!(rows[1]["pairedItem"]["item"], 2);
+
+    // allFieldsExcept：排除 tag 后按 v 去重
+    let rows = node_rows(
+        &dedupe(json!({"compare":"allFieldsExcept","fieldsToExclude":"tag"})),
+        "D",
+        &input,
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+
+    // removeOtherFields：只留被比较字段
+    let rows = node_rows(
+        &dedupe(json!({"compare":"selectedFields","fieldsToCompare":"v","options":{"removeOtherFields":true}})),
+        "D",
+        &input,
+    )
+    .await;
+    assert_eq!(rows[0]["json"], json!({"v":1}));
+}
+
+#[tokio::test]
+async fn aggregate_honours_include_modes_and_rename() {
+    let aggregate = |parameters: Value| {
+        p0_flow(
+            json!([
+                {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                {"name":"A","type":"n8n-nodes-base.aggregate","parameters":parameters},
+                {"name":"End","type":"n8n-nodes-base.noOp"}
+            ]),
+            json!({
+                "Start":{"main":[[{"node":"A","type":"main","index":0}]]},
+                "A":{"main":[[{"node":"End","type":"main","index":0}]]}
+            }),
+        )
+    };
+    let input = [json!({"v":1,"tag":"a","junk":true})];
+    let rows = node_rows(
+        &aggregate(json!({"aggregate":"aggregateAllItemData","include":"specifiedFields","fieldsToInclude":"v,tag"})),
+        "A",
+        &input,
+    )
+    .await;
+    assert_eq!(rows[0]["json"], json!({"data":[{"v":1,"tag":"a"}]}));
+
+    let rows = node_rows(
+        &aggregate(json!({
+            "aggregate":"aggregateAllItemData",
+            "include":"allFieldsExcept","fieldsToExclude":"junk","destinationFieldName":"rows"
+        })),
+        "A",
+        &input,
+    )
+    .await;
+    assert_eq!(rows[0]["json"], json!({"rows":[{"v":1,"tag":"a"}]}));
+
+    // aggregateIndividualFields + 逐字段 renameField
+    let rows = node_rows(
+        &aggregate(json!({
+            "aggregate":"aggregateIndividualFields",
+            "fieldsToAggregate":{"fieldToAggregate":[
+                {"fieldToAggregate":"v","renameField":true,"outputFieldName":"values"},
+                {"fieldToAggregate":"tag","renameField":false,"outputFieldName":"ignored"}
+            ]}
+        })),
+        "A",
+        &input,
+    )
+    .await;
+    assert_eq!(rows[0]["json"], json!({"values":[1],"tag":["a"]}));
+
+    // 不写 aggregate 时默认是 aggregateIndividualFields（与 n8n 一致）
+    let rows = node_rows(
+        &aggregate(json!({"fieldsToAggregate":{"fieldToAggregate":[{"fieldToAggregate":"v"}]}})),
+        "A",
+        &input,
+    )
+    .await;
+    assert_eq!(rows[0]["json"], json!({"v":[1]}));
+}
+
+#[tokio::test]
+async fn wait_accepts_expression_amounts() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"W","type":"n8n-nodes-base.wait","parameters":{
+                "resume":"timeInterval","amount":"={{ $json.secs }}","unit":"seconds"
+            }},
+            {"name":"End","type":"n8n-nodes-base.noOp"}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"W","type":"main","index":0}]]},
+            "W":{"main":[[{"node":"End","type":"main","index":0}]]}
+        }),
+    );
+    let started = std::time::Instant::now();
+    let rows = node_rows(&flow, "W", &[json!({"secs":0.2})]).await;
+    assert_eq!(rows.len(), 1);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(200),
+        "表达式 amount 没有被求值"
     );
 }

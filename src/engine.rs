@@ -25,6 +25,10 @@ use std::{
 
 pub type Credentials = HashMap<(&'static str, String, bool), Value>;
 
+/// 一个 join 节点攒的输入：带 `inputPort` 标记的行、每个输入端口已到达的批次数、
+/// 每个输入端口的 `source` 记录（供 `$('上游节点').item` 顺着 `pairedItem.input` 追溯）。
+type JoinBuffer = (Vec<Value>, Vec<usize>, Vec<Option<Value>>);
+
 /// How deep a workflow may call other workflows. n8n has no limit because the
 /// recursion would be a queue round trip; ours runs inline, so the depth is the
 /// only thing standing between a cycle and a worker that never returns.
@@ -131,10 +135,16 @@ pub(super) async fn execute(
     // Arrivals carry (upstream name, run, output port, input port).
     let mut pending = VecDeque::from([(first, None::<(&str, usize, usize, usize)>)]);
     // Join-style nodes buffer every arrival until all declared inputs delivered.
-    let mut joins: HashMap<usize, (Vec<Value>, Vec<usize>)> = HashMap::new();
+    // Per input port we keep the arrival count and its `source` entry, because the
+    // recorded provenance must name *each* predecessor: `$('node').item` resolves
+    // through `pairedItem.input -> source[input]`.
+    let mut joins: HashMap<usize, JoinBuffer> = HashMap::new();
     // Hoisted so the join input borrow survives to the end of the loop body.
     #[allow(unused_assignments)]
     let mut join_input: Vec<Value> = Vec::new();
+    // 同样的借用原因：join 节点的 source 也要活到循环体结束
+    #[allow(unused_assignments)]
+    let mut join_source: Value = json!([]);
     let mut remaining = 16 * 1024 * 1024_usize;
     let mut remaining_rows = 100_000_usize;
     let mut index = 0;
@@ -151,9 +161,14 @@ pub(super) async fn execute(
                     // Join nodes collect every arrival tagged with its input
                     // port and only run once all declared inputs delivered.
                     let expected = node.join.as_deref().unwrap_or(&[]);
-                    let (mut buffer, mut received) = joins
-                        .remove(&id)
-                        .unwrap_or_else(|| (Vec::new(), vec![0; expected.len()]));
+                    let (mut buffer, mut received, mut sources) =
+                        joins.remove(&id).unwrap_or_else(|| {
+                            (
+                                Vec::new(),
+                                vec![0; expected.len()],
+                                vec![None; expected.len()],
+                            )
+                        });
                     for row in rows {
                         if buffer.len() >= 100_000 {
                             return Err("merge input exceeds 100000 items".into());
@@ -162,19 +177,26 @@ pub(super) async fn execute(
                         tagged["inputPort"] = json!(in_port);
                         buffer.push(tagged);
                     }
+                    // 同一个端口可能到达多次（循环/多批），保留最后一次的来源
+                    if let Some(slot) = sources.get_mut(in_port) {
+                        *slot = Some(json!({
+                            "previousNode":name, "previousNodeOutput":port, "previousNodeRun":run
+                        }));
+                    }
                     received[in_port] += 1;
                     if !expected
                         .iter()
                         .zip(&received)
                         .all(|(want, got)| got >= want)
                     {
-                        joins.insert(id, (buffer, received));
+                        joins.insert(id, (buffer, received, sources));
                         continue;
                     }
                     join_input = buffer;
+                    join_source = Value::Array(sources.into_iter().flatten().collect());
                     (
                         join_input.iter().collect(),
-                        json!([{"previousNode":name, "previousNodeOutput":port, "previousNodeRun":run}]),
+                        std::mem::take(&mut join_source),
                     )
                 } else {
                     let input = rows.iter().map(|row| &row["json"]).collect();

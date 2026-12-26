@@ -43,6 +43,11 @@ fn build(raw: &Value) -> Compiled<'_> {
     if p.get("mode").is_some_and(|m| m != "manual") {
         return Err("expected manual or raw mapping".into());
     }
+    // n8n < 1.0 导出的「编辑字段」是 `fields.values[]` + `stringValue` 这类带类型后缀的键。
+    // n8n 自己靠节点版本迁移在加载时转换；这里直接认，老模板才能原样导入。
+    if p.get("assignments").is_none() && p["fields"]["values"].is_array() {
+        return legacy_set(p);
+    }
     let flat = p["assignments"].is_array();
     let list = if flat {
         &p["assignments"]
@@ -85,6 +90,54 @@ fn build(raw: &Value) -> Compiled<'_> {
         dots: p["options"]["dotNotation"] != false,
     }))
 }
+/// 老版「编辑字段」：`fields.values[]`，值放在 `stringValue` / `numberValue` /
+/// `booleanValue` / `arrayValue` / `objectValue`，`keepOnlySet` 控制是否丢弃其他字段。
+fn legacy_set(p: &Value) -> Compiled<'_> {
+    let list = p["fields"]["values"]
+        .as_array()
+        .filter(|l| !l.is_empty() && l.len() <= 128)
+        .ok_or("expected 1..128 fields")?;
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for item in list {
+        let name = item["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.contains("{{"))
+            .ok_or("expected a static field name")?;
+        // v2 风格 {name,type,value} 与 v1 风格 {name,stringValue} 都认
+        let (kind, value) = match (item.get("value"), item.get("type").and_then(Value::as_str)) {
+            (Some(value), Some(kind)) => (kind.to_owned(), value.clone()),
+            _ => [
+                ("string", "stringValue"),
+                ("number", "numberValue"),
+                ("boolean", "booleanValue"),
+                ("array", "arrayValue"),
+                ("object", "objectValue"),
+            ]
+            .iter()
+            .find_map(|(kind, key)| item.get(*key).map(|v| ((*kind).to_owned(), v.clone())))
+            .ok_or_else(|| format!("field {name}: unsupported legacy value"))?,
+        };
+        if !matches!(
+            kind.as_str(),
+            "string" | "number" | "boolean" | "array" | "object"
+        ) {
+            return Err(format!("field {name}: unsupported field type {kind}"));
+        }
+        if names.iter().any(|(n, _): &(String, String)| n == name) {
+            return Err(format!("duplicate field {name}"));
+        }
+        names.push((name.to_owned(), kind));
+        values.push(value);
+    }
+    Ok(Box::new(Fields {
+        names,
+        values: Parameters::fields(&values)?,
+        keep: p["keepOnlySet"] != true,
+        dots: p["options"]["dotNotation"] != false,
+    }))
+}
+
 pub(super) fn cast(v: Value, kind: &str) -> Result<Value, String> {
     if v.is_null() {
         return Ok(v);

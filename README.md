@@ -158,7 +158,7 @@ curl --noproxy '*' -fsS -H "X-N8N-API-KEY: $key" "$api/executions/$job?includeDa
 | 数据 | `postgres` / `mySql` | `executeQuery` 为主，参数化绑定、批量、多语句事务 |
 | 处理 | `set` / `code` | 字段赋值与改写；Code 支持 QuickJS / Python / Rhai 三种语言 |
 | 转换 | `filter` / `sort` / `aggregate` / `limit` / `removeDuplicates` / `splitOut` | n8n Transform 六件套：条件过滤（与 `if` 同一套 v2 条件文法）、多字段排序、聚合、限量、去重（全量/连续）、按数组或对象键值拆分；参数形状与 n8n 导出一致 |
-| 控制流 | `if` / `switch` / `merge` / `wait` / `stopAndError` / `noOp` | 条件分流（真/假端口）、多路分支（规则数即端口数，支持 fallback）、多输入合并（append / chooseBranch / combineByFields / combineByPosition / combineAll，等齐所有输入再执行）、阻塞等待（上限 30 秒）、按指定错误信息终止、占位节点 |
+| 控制流 | `if` / `switch` / `merge` / `wait` / `stopAndError` / `noOp` | 条件分流（真/假端口）、多路分支（规则数即端口数，支持 fallback）、多输入合并（`append` / `chooseBranch` / `combine`：按字段、按位置、笛卡尔积，五种 `joinMode` + `outputDataFrom` + 多匹配策略 + 冲突解决，等齐所有输入再执行）、阻塞等待（上限 30 秒，`amount` 支持表达式）、按指定错误信息终止、占位节点。逐参数对照见 [docs/nodes-flow.md](docs/nodes-flow.md) |
 | 子流程 | `executeWorkflow` / `executeWorkflowTrigger` | 内联调用子流程，或作为子流程入口接收父输入 |
 | 出站 | `httpRequest` | 需要配置 `RUSTFLOW_HTTP_ORIGINS` 白名单；URL 可静态或 `=https://api/jobs/{{ $json.id }}`；支持查询参数、自定义头、Basic / Header / Query 三种凭据、json / raw / form 请求体、`neverError`、text 响应，以及 `responseContainsNextURL` 分页（`$response` + `nextURL`，单 item 最多 20 页，每跳 origin 单独校验） |
 

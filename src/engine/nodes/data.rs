@@ -90,13 +90,102 @@ impl Node for FilterOp {
     }
 }
 
+/// Parse a n8n "field list" parameter: comma-separated string, or a string array.
+/// Dotted paths are rejected because n8n would build nested objects for them and
+/// this engine only ever writes flat keys — a silent shape change is worse.
+fn field_list(raw: &Value, max: usize, what: &str) -> Result<Vec<String>, String> {
+    let list: Vec<String> = match raw {
+        Value::String(s) => s.split(',').map(str::to_owned).collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Value::Null => Vec::new(),
+        _ => return Err(format!("{what} must be a comma-separated string")),
+    };
+    let mut out = Vec::new();
+    for field in list {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        if field.contains('.') || field.contains('[') {
+            return Err(format!(
+                "{what}: nested path `{field}` is not supported, use a top-level field"
+            ));
+        }
+        out.push(field.to_owned());
+    }
+    if out.len() > max {
+        return Err(format!("{what}: at most {max} fields"));
+    }
+    Ok(out)
+}
+
+/// `include` as n8n models it on Aggregate: which fields of each item survive.
+enum Keep {
+    All,
+    Selected(Vec<String>),
+    Except(Vec<String>),
+}
+
+impl Keep {
+    fn parse(include: &Value, selected: &Value, excluded: &Value) -> Result<Keep, String> {
+        let mode = include.as_str().unwrap_or("allFields");
+        match mode {
+            "allFields" => Ok(Keep::All),
+            "specifiedFields" => {
+                let fields = field_list(selected, 64, "fieldsToInclude")?;
+                if fields.is_empty() {
+                    return Err("include=specifiedFields needs fieldsToInclude".into());
+                }
+                Ok(Keep::Selected(fields))
+            }
+            "allFieldsExcept" => {
+                let fields = field_list(excluded, 64, "fieldsToExclude")?;
+                if fields.is_empty() {
+                    return Err("include=allFieldsExcept needs fieldsToExclude".into());
+                }
+                Ok(Keep::Except(fields))
+            }
+            other => Err(format!("unsupported include mode {other}")),
+        }
+    }
+
+    fn apply(&self, item: &Value) -> Value {
+        match self {
+            Keep::All => item.clone(),
+            Keep::Selected(fields) => {
+                let mut out = serde_json::Map::new();
+                for field in fields {
+                    if let Some(value) = get_path(item, field) {
+                        out.insert(field.clone(), value.clone());
+                    }
+                }
+                Value::Object(out)
+            }
+            Keep::Except(fields) => {
+                let mut out = match item.as_object() {
+                    Some(map) => map.clone(),
+                    None => serde_json::Map::new(),
+                };
+                for field in fields {
+                    out.remove(field);
+                }
+                Value::Object(out)
+            }
+        }
+    }
+}
+
 pub(super) fn aggregate_spec() -> NodeSpec {
     NodeSpec::new(
         "n8n-nodes-base.aggregate",
         build_aggregate,
         json!({
             "title":"聚合","caption":"Aggregate","desc":"把多条数据合并成一条","version":1,"group":"transform",
-            "defaults":{"aggregate":"aggregateAllItemData","destinationFieldName":"data","fieldsToAggregate":{"fieldToAggregate":[{"fieldToAggregate":""}]},"options":{}},
+            "defaults":{"aggregate":"aggregateIndividualFields","destinationFieldName":"data","fieldsToAggregate":{"fieldToAggregate":[{"fieldToAggregate":"id","renameField":false}]},"options":{}},
             "properties":[
                 {"name":"aggregate","label":"聚合方式","type":"select","options":[["aggregateAllItemData","全部合并为一条"],["aggregateIndividualFields","按字段聚合"]]},
                 {"name":"destinationFieldName","label":"输出字段名","type":"string","show":{"aggregate":"aggregateAllItemData"}},
@@ -110,13 +199,27 @@ struct Aggregate {
     all_items: bool,
     fields: Vec<(String, String)>, // (source path, output name)
     destination: String,
+    keep: Keep,
 }
 
 fn build_aggregate(raw: &Value) -> Compiled<'_> {
     let p = &raw["parameters"];
-    let mode = p["aggregate"].as_str().unwrap_or("aggregateAllItemData");
+    // n8n 的默认是 aggregateIndividualFields（fieldsToAggregate 里逐字段聚合）
+    let mode = p["aggregate"]
+        .as_str()
+        .unwrap_or("aggregateIndividualFields");
     if !matches!(mode, "aggregateAllItemData" | "aggregateIndividualFields") {
         return Err("unsupported aggregate mode".into());
+    }
+    // Binary handling is out of scope for this engine; say so instead of dropping it.
+    if p["options"]["includeBinaries"] == true || p["options"]["keepOnlyUnique"] == true {
+        return Err("aggregate options.includeBinaries / keepOnlyUnique are not supported".into());
+    }
+    if p["options"]["mergeLists"] == true || p["options"]["keepMissing"] == true {
+        return Err("aggregate options.mergeLists / keepMissing are not supported".into());
+    }
+    if p["options"]["disableDotNotation"] == true {
+        return Err("aggregate options.disableDotNotation is not supported".into());
     }
     let destination = p["destinationFieldName"]
         .as_str()
@@ -124,6 +227,7 @@ fn build_aggregate(raw: &Value) -> Compiled<'_> {
         .unwrap_or("data")
         .trim()
         .to_owned();
+    let keep = Keep::parse(&p["include"], &p["fieldsToInclude"], &p["fieldsToExclude"])?;
     let mut fields = vec![];
     if mode == "aggregateIndividualFields" {
         let list = p["fieldsToAggregate"]["fieldToAggregate"]
@@ -135,10 +239,12 @@ fn build_aggregate(raw: &Value) -> Compiled<'_> {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("expected a fieldToAggregate path")?;
-            let out = f["outputFieldName"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(src);
+            // n8n only reads outputFieldName when "Rename Field" is on.
+            let rename = f["renameField"] == true;
+            let out = match f["outputFieldName"].as_str() {
+                Some(name) if rename && !name.trim().is_empty() => name.trim(),
+                _ => src,
+            };
             fields.push((src.trim().to_owned(), out.trim().to_owned()));
         }
     }
@@ -146,6 +252,7 @@ fn build_aggregate(raw: &Value) -> Compiled<'_> {
         all_items: mode == "aggregateAllItemData",
         fields,
         destination,
+        keep,
     }))
 }
 
@@ -158,10 +265,8 @@ impl Node for Aggregate {
         Box::pin(async move {
             let mut item = serde_json::Map::new();
             if self.all_items {
-                item.insert(
-                    self.destination.clone(),
-                    Value::Array(input.iter().map(|v| (*v).clone()).collect()),
-                );
+                let kept: Vec<Value> = input.iter().map(|v| self.keep.apply(v)).collect();
+                item.insert(self.destination.clone(), Value::Array(kept));
             } else {
                 for (src, out) in &self.fields {
                     let values: Vec<Value> = input
@@ -248,11 +353,12 @@ pub(super) fn remove_duplicates_spec() -> NodeSpec {
         build_duplicates,
         json!({
             "title":"去重","caption":"Remove Duplicates","desc":"按字段或整体内容剔除重复数据项","version":2,"group":"transform",
-            "defaults":{"operation":"removeDuplicates","compare":"allFields","options":{}},
+            "defaults":{"operation":"removeDuplicateInputItems","compare":"allFields","options":{}},
             "properties":[
-                {"name":"operation","label":"操作","type":"select","options":[["removeDuplicates","去重"],["removeConsecutiveDuplicates","连续去重"]]},
-                {"name":"compare","label":"比较方式","type":"select","options":[["allFields","全部字段"],["specifiedFields","指定字段"]]},
-                {"name":"fieldsUi.values","label":"比较字段","type":"assignments","show":{"compare":"specifiedFields"}}
+                {"name":"operation","label":"操作","type":"select","options":[["removeDuplicateInputItems","去重"],["removeConsecutiveDuplicates","连续去重"]]},
+                {"name":"compare","label":"比较方式","type":"select","options":[["allFields","全部字段"],["selectedFields","指定字段"],["allFieldsExcept","排除字段"]]},
+                {"name":"fieldsToCompare","label":"比较字段","type":"string","show":{"compare":"selectedFields"},"help":"逗号分隔的字段名，如 id,code"},
+                {"name":"fieldsToExclude","label":"排除字段","type":"string","show":{"compare":"allFieldsExcept"},"help":"逗号分隔的字段名"}
             ]
         }),
     )
@@ -260,49 +366,67 @@ pub(super) fn remove_duplicates_spec() -> NodeSpec {
 
 struct Dedupe {
     consecutive: bool,
-    all_fields: bool,
-    fields: Vec<String>,
+    compare: Keep,
+    /// Drop every field that was not compared (n8n `options.removeOtherFields`).
+    remove_other_fields: bool,
 }
 
 fn build_duplicates(raw: &Value) -> Compiled<'_> {
     let p = &raw["parameters"];
-    let op = p["operation"].as_str().unwrap_or("removeDuplicates");
-    if !matches!(op, "removeDuplicates" | "removeConsecutiveDuplicates") {
-        return Err("unsupported removeDuplicates operation".into());
-    }
-    let all_fields = p["compare"].as_str().unwrap_or("allFields") != "specifiedFields";
-    let mut fields = vec![];
-    if !all_fields {
-        let list = p["fieldsUi"]["values"]
-            .as_array()
-            .filter(|a| !a.is_empty() && a.len() <= 64)
-            .ok_or("expected 1..64 dedupe fields")?;
-        for f in list {
-            let name = f["fieldName"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("expected a dedupe fieldName")?;
-            fields.push(name.trim().to_owned());
+    // n8n v2 默认 `removeDuplicateInputItems`；v1 没有 operation 字段，
+    // 老导出里也有 `removeDuplicates` 这种写法，三个都认。
+    let op = p["operation"]
+        .as_str()
+        .unwrap_or("removeDuplicateInputItems");
+    let consecutive = match op {
+        "removeDuplicateInputItems" | "removeDuplicates" => false,
+        "removeConsecutiveDuplicates" => true,
+        other => {
+            return Err(format!(
+                "unsupported removeDuplicates operation {other}（跨执行去重需要历史存储，本引擎不做）"
+            ));
         }
+    };
+    if p["options"]["disableDotNotation"] == true {
+        return Err("removeDuplicates options.disableDotNotation is not supported".into());
     }
+    let compare = p["compare"].as_str().unwrap_or("allFields");
+    let compare = match compare {
+        // 0.8.0 自己的写法，保留兼容
+        "specifiedFields" => "selectedFields",
+        other => other,
+    };
+    let fields = match compare {
+        "allFields" => Keep::All,
+        "selectedFields" => {
+            let list = field_list(&p["fieldsToCompare"], 64, "fieldsToCompare")?;
+            if list.is_empty() {
+                return Err("compare=selectedFields needs fieldsToCompare".into());
+            }
+            Keep::Selected(list)
+        }
+        "allFieldsExcept" => {
+            let list = field_list(&p["fieldsToExclude"], 64, "fieldsToExclude")?;
+            if list.is_empty() {
+                return Err("compare=allFieldsExcept needs fieldsToExclude".into());
+            }
+            Keep::Except(list)
+        }
+        other => return Err(format!("unsupported removeDuplicates compare mode {other}")),
+    };
     Ok(Box::new(Dedupe {
-        consecutive: op == "removeConsecutiveDuplicates",
-        all_fields,
-        fields,
+        consecutive,
+        compare: fields,
+        remove_other_fields: p["options"]["removeOtherFields"] == true,
     }))
 }
 
 impl Dedupe {
-    fn key(&self, v: &Value) -> Value {
-        if self.all_fields {
-            v.clone()
-        } else {
-            Value::Array(
-                self.fields
-                    .iter()
-                    .map(|f| get_path(v, f).cloned().unwrap_or(Value::Null))
-                    .collect(),
-            )
+    /// Comparison key: the whole item, or the kept projection of it.
+    fn key(&self, v: &Value) -> String {
+        match &self.compare {
+            Keep::All => v.to_string(),
+            keep => keep.apply(v).to_string(),
         }
     }
 }
@@ -318,14 +442,19 @@ impl Node for Dedupe {
             let mut prev: Option<String> = None;
             let mut out = vec![];
             for (i, v) in input.iter().enumerate() {
-                let key = self.key(v).to_string();
+                let key = self.key(v);
                 let keep = if self.consecutive {
                     prev.as_deref() != Some(key.as_str())
                 } else {
                     seen.insert(key.clone())
                 };
                 if keep {
-                    out.push(paired(v, i));
+                    let json = if self.remove_other_fields {
+                        self.compare.apply(v)
+                    } else {
+                        (*v).clone()
+                    };
+                    out.push(json!({"json":json,"pairedItem":{"item":i}}));
                 }
                 prev = Some(key);
             }
@@ -339,21 +468,31 @@ pub(super) fn split_out_spec() -> NodeSpec {
         "n8n-nodes-base.splitOut",
         build_split_out,
         json!({
-            "title":"拆分字段","caption":"Split Out","desc":"把数组字段拆成多条数据项","version":1,"group":"transform",
-            "defaults":{"fieldToSplitOut":"data","include":"noOtherFields","destinationFieldName":"value","options":{}},
+            "title":"拆分字段","caption":"Split Out","desc":"把数组/对象字段拆成多条数据项","version":1,"group":"transform",
+            "defaults":{"fieldToSplitOut":"data","include":"noOtherFields","options":{}},
             "properties":[
                 {"name":"fieldToSplitOut","label":"拆分字段","type":"string","required":true},
-                {"name":"include","label":"携带其他字段","type":"select","options":[["noOtherFields","不携带"],["allOtherFields","全部携带"]]},
-                {"name":"destinationFieldName","label":"输出字段名","type":"string"}
+                {"name":"include","label":"携带其他字段","type":"select","options":[["noOtherFields","不携带"],["allOtherFields","全部携带"],["selectedOtherFields","指定字段"]]},
+                {"name":"fieldsToInclude","label":"携带哪些字段","type":"string","show":{"include":"selectedOtherFields"}},
+                {"name":"options.destinationFieldName","label":"输出字段名","type":"string","help":"留空时对外层对象元素做字段并进；否则用 fieldToSplitOut 作字段名"}
             ]
         }),
     )
 }
 
+const SPLIT_CAP: usize = 100_000;
+
+enum Carried {
+    None,
+    All,
+    Selected(Vec<String>),
+}
+
 struct SplitOut {
     field: String,
-    include_all: bool,
-    destination: String,
+    carried: Carried,
+    /// `None` means n8n's `destinationFieldName: ''`.
+    destination: Option<String>,
 }
 
 fn build_split_out(raw: &Value) -> Compiled<'_> {
@@ -364,19 +503,37 @@ fn build_split_out(raw: &Value) -> Compiled<'_> {
         .ok_or("expected a fieldToSplitOut path")?
         .trim()
         .to_owned();
-    let include = p["include"].as_str().unwrap_or("noOtherFields");
-    if !matches!(include, "noOtherFields" | "allOtherFields") {
-        return Err("unsupported splitOut include mode".into());
+    if p["options"]["disableDotNotation"] == true {
+        return Err("splitOut options.disableDotNotation is not supported".into());
     }
-    let destination = p["destinationFieldName"]
+    let include = p["include"].as_str().unwrap_or("noOtherFields");
+    let carried = match include {
+        "noOtherFields" => Carried::None,
+        "allOtherFields" => Carried::All,
+        "selectedOtherFields" => {
+            let fields = field_list(&p["fieldsToInclude"], 32, "fieldsToInclude")?;
+            if fields.is_empty() {
+                return Err("include=selectedOtherFields needs fieldsToInclude".into());
+            }
+            Carried::Selected(fields)
+        }
+        other => return Err(format!("unsupported splitOut include mode {other}")),
+    };
+    // 新版 n8n 把 destinationFieldName 放进 options，旧导出在顶层；两处都认。
+    let destination = p["options"]["destinationFieldName"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("value")
-        .trim()
-        .to_owned();
+        .or_else(|| p["destinationFieldName"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(name) = &destination
+        && (name.contains('.') || name.len() > 256)
+    {
+        return Err("destinationFieldName must be a single top-level field".into());
+    }
     Ok(Box::new(SplitOut {
         field,
-        include_all: include == "allOtherFields",
+        carried,
         destination,
     }))
 }
@@ -390,38 +547,49 @@ impl Node for SplitOut {
         Box::pin(async move {
             let mut out = vec![];
             for (i, v) in input.iter().enumerate() {
-                let part = get_path(v, &self.field)
-                    .cloned()
-                    .ok_or(format!("fieldToSplitOut `{}` not found", self.field))?;
-                let others: serde_json::Map<String, Value> = match v.as_object() {
-                    Some(o) if self.include_all => o
-                        .iter()
-                        .filter(|(k, _)| k.as_str() != self.field)
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                    _ => serde_json::Map::new(),
-                };
-                let pieces: Vec<Value> = match part {
-                    // Object entries expand to top-level `key`/`value` fields.
-                    Value::Object(entries) => entries
-                        .into_iter()
-                        .map(|(k, value)| json!({"__entry_key":k,"__entry_value":value}))
-                        .collect(),
-                    Value::Array(items) => items,
-                    _ => vec![part],
+                // n8n：字段缺失或为 null 时该 item 不产出任何输出，也不报错。
+                let pieces: Vec<Value> = match get_path(v, &self.field) {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items.clone(),
+                    Some(Value::Object(map)) => map.values().cloned().collect(),
+                    Some(scalar) => vec![scalar.clone()],
                 };
                 for piece in pieces {
-                    let mut item = others.clone();
-                    if piece.get("__entry_key").is_some() {
-                        item.insert("key".into(), piece["__entry_key"].clone());
-                        item.insert("value".into(), piece["__entry_value"].clone());
-                    } else {
-                        item.insert(self.destination.clone(), piece);
+                    let mut item: serde_json::Map<String, Value> = match &self.carried {
+                        Carried::None => serde_json::Map::new(),
+                        Carried::All => match v.as_object() {
+                            Some(map) => map
+                                .iter()
+                                .filter(|(k, _)| k.as_str() != self.field.as_str())
+                                .map(|(k, val)| (k.clone(), val.clone()))
+                                .collect(),
+                            None => serde_json::Map::new(),
+                        },
+                        Carried::Selected(fields) => fields
+                            .iter()
+                            .filter_map(|f| get_path(v, f).map(|val| (f.clone(), val.clone())))
+                            .collect(),
+                    };
+                    match &self.destination {
+                        Some(name) => {
+                            item.insert(name.clone(), piece);
+                        }
+                        // 没有目标字段名且元素是对象：n8n 把它的字段并进 item。
+                        None if piece.is_object() => {
+                            if let Value::Object(map) = piece {
+                                for (k, val) in map {
+                                    item.insert(k, val);
+                                }
+                            }
+                        }
+                        None => {
+                            item.insert(self.field.clone(), piece);
+                        }
                     }
                     out.push(json!({"json":Value::Object(item),"pairedItem":{"item":i}}));
-                }
-                if out.len() > 100_000 {
-                    return Err("splitOut exceeds 100000 items".into());
+                    if out.len() > SPLIT_CAP {
+                        return Err("splitOut exceeds 100000 items".into());
+                    }
                 }
             }
             Ok(vec![out])

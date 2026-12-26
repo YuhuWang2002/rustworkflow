@@ -127,3 +127,94 @@ RF_URL=http://127.0.0.1:20868 N8N_API_KEY="$(./scripts/v4.sh key)" python3 tests
 2. 表达式语法子集不做 JS 全兼容，`$now`、`$env`、`$items()`、箭头函数都不支持，需要时得用 Code 节点兜过去。
 3. HTTP 节点的动态 URL、动态鉴权没做。
 4. n8n 模板抽样跑准入通过率的基线门禁仍未建立。
+## 0.6.0 表达式改造记录
+
+2026-12-26，修 0.5.0 里被点名的两条真实缺陷，并把表达式从「语法子集」推进到「语义可信」：**缺失字段不再静默绑 NULL**，**HTTP 节点 URL 可以做动态路径**。版本号 `0.6.0`，动的是 `Cargo.toml`、`Cargo.lock`（rustflow 自身一处，另两个 0.5.0 是 `btoi`、`heck`，未动）、两份 compose、`docs/openapi.yaml`、`scripts/local.sh` 版本闸、README。
+
+### 改了什么
+
+| 项 | 0.5.0 | 0.6.0 |
+| --- | --- | --- |
+| 缺失字段 / 越界下标 | 静默返回 `null`，绑定成 SQL NULL，写库不报错 | `Val::Undef(path)` 一路传到绑定点，节点报 `NodeOperationError`，消息带路径：`$json.absent 不存在（可用 ?? 提供默认值）` |
+| 显式 JSON `null` | NULL | 仍是 NULL（`{"a":null}` 与 `{}` 区分开） |
+| `??` / `?.` | 只兜 `null` | 未定义与 `null` 都当空值 |
+| 箭头函数 | 不支持 | `r => expr`、`(a, b) => expr`，最多两个形参，解析期回退保证 `(1+2)*3` 不受影响 |
+| 集合方法 | 不支持 | `map` `filter` `find` `some` `every` `reduce`，单次最多 10000 项、结果 8 MiB |
+| `$items()` | 400 | `$items()`、`$items("Node")`、`$items("Node", 端口, 运行序号)` |
+| `$now` / `$today` | 400 | `$now` 为 DateTime，支持 `toISOString` `toUnix` `toMillis` `toFormat` `plus` `minus` 与 `year`…`iso` 属性；`$today` 为 `yyyy-MM-dd` |
+| `$env` | 400 | 默认全拒；`RUSTFLOW_EXPR_ENV_ALLOW` 白名单（精确名 / `PREFIX_*` / `*`）；`RUSTFLOW_*` `N8N_*` `QUEUE_BULL_*` `DATABASE_URL` `PG*` 与含 `KEY/TOKEN/SECRET/PASSWORD/PASS/CRED` 的名字**准入期 400** |
+| HTTP `url` | 必须是静态串，含 `{{` 直接拒 | 支持单表达式或模板，**逐 item** 解析并校验 scheme、无凭据、origin 白名单；重定向仍一律拒绝 |
+| 布尔语境 | 未定义直接报错 | 按 JS falsy：`$json.a \|\| 'alt'` → `'alt'`，三元走 else，`!` 为 true，`== null` 为 true（`=== null` 为 false）；只有 `&&` 会把未定义原样返回，绑定点照样报错 |
+
+### 门禁
+
+| 步骤 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --locked --all-targets -- -D warnings` | 通过，2.91 秒，零告警 |
+| `cargo build --release --locked` | 通过，22.88 秒，`rustflow 0.6.0` |
+| `cargo build --locked`（debug） | 通过，6.39 秒 |
+| `cargo test --locked` | 64 项全部通过（原 58 + 新增 6），0.02 秒 |
+| `tests/cluster.py`（临时库 + 真 Redis + 双 master 双 worker 双 runner） | 27 项全部通过，55.02 秒 |
+
+新增单测：`missing_fields_fail_loudly_while_explicit_null_binds`、`lambdas_and_collection_methods_evaluate`、`now_and_today_expose_dates`、`environment_variables_need_an_explicit_allowlist`、`undefined_is_falsy_but_binding_still_fails`、`http_urls_accept_templates_but_reject_authority_changes`。既有 `prepared_values_preserve_types_punctuation_and_null_positions` 里那个 `$json.missing` 断言按新语义改成 `$json.missing ?? null`。
+
+### 表达式行为实测
+
+同一实例（HTTP 26868），`manualTrigger → postgres`，SQL `SELECT $1::text AS v`，输入 `{"id":"A1","price":12,"nul":null,"nums":[1,2,3],"rows":[{"sku":"a","qty":2},{"sku":"b","qty":0}]}`。
+
+| 写法 | 结果 |
+| --- | --- |
+| `={{ $json.absent }}` | 执行失败：`$json.absent 不存在（可用 ?? 提供默认值）` |
+| `={{ $json.body.name }}` | 执行失败：`$json.body 不存在，无法继续取 .name` |
+| `={{ $json.rows[9] }}` | 执行失败：`$json.rows[9] 不存在` |
+| `={{ $json.absent ?? 'dft' }}` | `dft` |
+| `={{ $json.nul }}` | NULL（显式 null 保留） |
+| `={{ $json.absent?.deep ?? null }}` | NULL |
+| `={{ $json.absent \|\| 'alt' }}` | `alt` |
+| `={{ $json.absent == null }}` / `=== null` | `true` / `false` |
+| `={{ $json.rows.map(r => r.sku).join('-') }}` | `a-b` |
+| `={{ $json.nums.reduce((a, n) => a + n, 0) }}` | `6` |
+| `={{ $json.rows.find(r => r.sku === 'b').qty }}` | `0` |
+| `={{ $items().map(i => i.json.id).join(',') }}` | `A1` |
+| `={{ $items('Start', 0, 0)[0].json.id }}` | `A1` |
+| `={{ $now.toFormat('yyyy-MM-dd') }}` | `2026-12-26` |
+| `={{ $now.minus(7, 'days').toFormat('yyyy-MM-dd') }}` | `2026-12-19` |
+| `={{ $now.minus(1, 'month').toFormat('yyyy-MM-dd') }}` | `2026-11-26` |
+| `={{ $today }}` | `2026-12-26` |
+| `={{ $env.HOME }}` | 保存成功，执行失败：`$env.HOME 未放行（在 RUSTFLOW_EXPR_ENV_ALLOW 里加白名单）` |
+| `={{ $env.DB_PASSWORD }}` | 保存时 400：`$env.DB_PASSWORD 被策略拒绝（敏感变量）` |
+| `={{ $json.nums.slice(1) }}` | 执行失败：`unsupported array method 'slice'`（数组没有 `slice`，已写进文档） |
+
+### HTTP 动态 URL 实测
+
+起一个回显服务在 `127.0.0.1:26890`，实例以 `RUSTFLOW_HTTP_ORIGINS=http://127.0.0.1:26890` 启动（两个 worker 的 `/proc/<pid>/environ` 都确认拿到该变量）。
+
+| 场景 | 结果 |
+| --- | --- |
+| `=http://127.0.0.1:26890/j/{{ $json.id }}.json`，输入 `[{id:A1},{id:B2}]` | 200，两条输出分别命中 `/j/A1.json`、`/j/B2.json` |
+| 同上但 origin 换成 `26891`（未在白名单） | 执行失败：`item 0: HTTP origin http://127.0.0.1:26891 is not in RUSTFLOW_HTTP_ORIGINS` |
+| 静态 `http://127.0.0.1:26890/static.json` | 200，静态路径行为不变 |
+| `POST` + `=http://127.0.0.1:26890/post/{{ $json.id }}` + `jsonBody={{ $json }}` | 200，服务端收到 `{"id":"P9","price":5}` |
+
+### 延迟
+
+改造不动调度路径，但仍在同一实例上补测一次：60 个样本，P50 `7.89 ms`、P95 `13.94 ms`，与 0.5.0 的三轮（7.78–8.38 / 14.05–14.24）落在同一区间。
+
+### 过程中自己踩到并修掉的四个问题
+
+1. **路径拼接多一个点**：`$json.rows[4]` 报成 `$json.rows.[4]`。`path_prefix` 给 `Field` 统一补 `.`，下标忘了去掉尾部点，改成 `trim_end_matches('.')`。
+2. **解析错误被吞**：`Parameters` 里三处 `map_err(|_| "unsupported query parameter expression")` 把真实原因换成了一句空话，改后带出 `unsupported query parameter expression: <真实原因>`。这次能查出下面第 3 条，就是靠它。
+3. **lambda 形参在解析期被拒**：`Parser` 只认白名单变量，`r` 被当成未定义函数报 `unsupported variable or function 'r'`。给 `Parser` 加了 `bound` 栈，形参在函数体解析期间当合法标识符。
+4. **`||` 对未定义报错**：`$json.absent || 'alt'` 直接失败，和 JS 不一致。改成布尔语境按 falsy 处理，但 `&&` 保留「未定义原样返回、绑定点报错」，避免退回静默 NULL。
+
+另外自查纠正了两处文档夸大：数组没有 `slice`（只有字符串有），对象没有 `.length`（只有字符串、数组、`$items()`）。
+
+### 仍未做
+
+1. `$jmespath()`、`$if()`、对象合并、`$vars` 与 `$now` 的时区选项仍未支持。
+2. HTTP 节点仍只允许无鉴权、无自定义头的请求；动态鉴权、`sendHeaders`、分页未做。
+3. 对象没有 `.length`、数组没有 `slice`/`concat`，需要时用 `join` 或 Code 节点。
+4. `&&` 左侧未定义会在绑定时报错（与 JS 返回 undefined 一致），要兜底请用 `??`。
+
+`dist/` 重新打包为 `rustflow-0.6.0-linux-x86_64.tar.gz`、`rustflow-0.6.0-src.tar.gz` 与新的 `SHA256SUMS`，0.5.0 的包移入 `dist/archive/`。

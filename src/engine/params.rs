@@ -244,7 +244,7 @@ fn parse_parameter_text(
                 count_expression(expression_count)?;
                 check_expression_depth(item)?;
                 let parsed = Expr::parse(item.trim())
-                    .map_err(|_| "unsupported query parameter expression".to_string())?;
+                    .map_err(|e| format!("unsupported query parameter expression: {e}"))?;
                 params.push(Parameter::Expression(parsed));
             }
             return Ok(());
@@ -253,7 +253,7 @@ fn parse_parameter_text(
         count_expression(expression_count)?;
         check_expression_depth(expression)?;
         let parsed = Expr::parse(expression)
-            .map_err(|_| "unsupported query parameter expression".to_string())?;
+            .map_err(|e| format!("unsupported query parameter expression: {e}"))?;
         params.push(Parameter::Expression(parsed));
         return Ok(());
     }
@@ -278,7 +278,7 @@ fn parse_parameter_text(
                 count_expression(expression_count)?;
                 check_expression_depth(expression)?;
                 let parsed = Expr::parse(expression.trim())
-                    .map_err(|_| "unsupported query parameter expression".to_string())?;
+                    .map_err(|e| format!("unsupported query parameter expression: {e}"))?;
                 template.push(TemplatePart::Expression(parsed));
             }
         }

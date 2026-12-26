@@ -1,3 +1,4 @@
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde_json::{Value, json};
 
 use crate::engine::Context;
@@ -7,6 +8,8 @@ const MAX_DEPTH: u32 = 32;
 const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ARGS: usize = 8;
 const MAX_SPLIT: usize = 10_000;
+const MAX_ITER: usize = 10_000;
+const MAX_LAMBDA_PARAMS: usize = 2;
 
 pub(super) struct Expr {
     root: Node,
@@ -47,6 +50,10 @@ enum Node {
         args: Vec<Node>,
         optional: bool,
     },
+    Lambda {
+        params: Vec<String>,
+        body: Box<Node>,
+    },
 }
 
 impl Expr {
@@ -69,6 +76,7 @@ impl Expr {
             return Err("unexpected trailing expression characters".into());
         }
         check_depth(&root, 0)?;
+        check_static_env(&root)?;
         Ok(Self { root })
     }
 
@@ -78,7 +86,7 @@ impl Expr {
         input: &[&Value],
         index: usize,
     ) -> Result<Value, String> {
-        let mut evaluator = Evaluator { ctx, input, index };
+        let mut evaluator = Evaluator::new(ctx, input, index);
         let value = evaluator.eval(&self.root)?.into_json()?;
         let encoded = serde_json::to_string(&value).map_err(|e| e.to_string())?;
         if encoded.len() > MAX_RESULT_BYTES {
@@ -88,11 +96,8 @@ impl Expr {
     }
 }
 
-fn check_depth(node: &Node, depth: u32) -> Result<(), String> {
-    if depth > MAX_DEPTH {
-        return Err("expression is too deeply nested".into());
-    }
-    let children: Vec<&Node> = match node {
+fn children_of(node: &Node) -> Vec<&Node> {
+    match node {
         Node::Unary { expr, .. } => vec![expr],
         Node::Binary { left, right, .. } => vec![left, right],
         Node::Ternary {
@@ -109,9 +114,16 @@ fn check_depth(node: &Node, depth: u32) -> Result<(), String> {
         }
         Node::Array(items) => items.iter().collect(),
         Node::Object(items) => items.iter().map(|(_, v)| v).collect(),
+        Node::Lambda { body, .. } => vec![body],
         Node::Lit(_) | Node::Var(_) => Vec::new(),
-    };
-    for child in children {
+    }
+}
+
+fn check_depth(node: &Node, depth: u32) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Err("expression is too deeply nested".into());
+    }
+    for child in children_of(node) {
         check_depth(child, depth + 1)?;
     }
     Ok(())
@@ -121,6 +133,7 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     depth: u32,
+    bound: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -129,6 +142,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             depth: 0,
+            bound: Vec::new(),
         }
     }
 
@@ -376,6 +390,9 @@ impl<'a> Parser<'a> {
         };
 
         if c == '(' {
+            if let Some(lambda) = self.try_paren_lambda()? {
+                return Ok(lambda);
+            }
             self.bump();
             let node = self.expression()?;
             self.expect(')')?;
@@ -440,17 +457,88 @@ impl<'a> Parser<'a> {
 
         if c.is_alphabetic() || c == '_' || c == '$' {
             let name = self.identifier()?;
+            self.skip_ws();
+            if self.starts("=>") {
+                if !plain_identifier(&name) {
+                    return Err("lambda parameter must be a plain identifier".into());
+                }
+                self.pos += 2;
+                self.bound.push(name.clone());
+                let body = self.expression();
+                self.bound.pop();
+                return Ok(Node::Lambda {
+                    params: vec![name],
+                    body: Box::new(body?),
+                });
+            }
+            if self.bound.iter().any(|bound| bound == &name) {
+                return Ok(Node::Var(name));
+            }
             return match name.as_str() {
                 "true" => Ok(Node::Lit(Value::Bool(true))),
                 "false" => Ok(Node::Lit(Value::Bool(false))),
                 "null" => Ok(Node::Lit(Value::Null)),
                 "$json" | "$itemIndex" | "$workflow" | "$execution" | "$runIndex" | "$input"
-                | "$node" | "$" | "Number" | "String" => Ok(Node::Var(name)),
+                | "$node" | "$" | "Number" | "String" | "$now" | "$today" | "$env" | "$items" => {
+                    Ok(Node::Var(name))
+                }
                 _ => Err(format!("unsupported variable or function '{name}'")),
             };
         }
 
         Err(format!("unexpected character '{c}'"))
+    }
+
+    // `(a, b) => ...` shares a prefix with `(expr)`. Try the lambda form first and
+    // restore the cursor when the shape does not match, so `(1 + 2) * 3` still parses.
+    fn try_paren_lambda(&mut self) -> Result<Option<Node>, String> {
+        let start = self.pos;
+        self.bump();
+        let mut params = Vec::new();
+
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(c) if c.is_alphabetic() || c == '_' => {}
+                Some(')') if params.is_empty() => {
+                    self.pos = start;
+                    return Ok(None);
+                }
+                _ => {
+                    self.pos = start;
+                    return Ok(None);
+                }
+            }
+            params.push(self.identifier()?);
+            self.skip_ws();
+            if self.consume(',') {
+                continue;
+            }
+            if self.consume(')') {
+                break;
+            }
+            self.pos = start;
+            return Ok(None);
+        }
+
+        self.skip_ws();
+        if !self.starts("=>") {
+            self.pos = start;
+            return Ok(None);
+        }
+        if params.len() > MAX_LAMBDA_PARAMS {
+            return Err("lambda takes at most two parameters".into());
+        }
+        self.pos += 2;
+        for param in &params {
+            self.bound.push(param.clone());
+        }
+        let body = self.expression();
+        self.bound.truncate(self.bound.len() - params.len());
+        Ok(Some(Node::Lambda {
+            params,
+            body: Box::new(body?),
+        }))
     }
 
     fn identifier(&mut self) -> Result<String, String> {
@@ -576,10 +664,22 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn plain_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('$')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && !matches!(name, "true" | "false" | "null")
+}
+
 fn check_call(callee: &Node, argc: usize) -> Result<(), String> {
     match callee {
         Node::Var(name) => {
-            if matches!(name.as_str(), "Number" | "String" | "$") && argc == 1 {
+            let allowed = (matches!(name.as_str(), "Number" | "String" | "$") && argc == 1)
+                || (name == "$items" && argc <= 3);
+            if allowed {
                 Ok(())
             } else {
                 Err(format!("unsupported function '{name}'"))
@@ -612,6 +712,18 @@ fn check_call(callee: &Node, argc: usize) -> Result<(), String> {
                     | "padEnd"
                     | "toString"
                     | "join"
+                    | "map"
+                    | "filter"
+                    | "find"
+                    | "some"
+                    | "every"
+                    | "reduce"
+                    | "toISOString"
+                    | "toMillis"
+                    | "toUnix"
+                    | "toFormat"
+                    | "plus"
+                    | "minus"
             );
             if !allowed {
                 return Err(format!("unsupported method '{name}'"));
@@ -619,7 +731,7 @@ fn check_call(callee: &Node, argc: usize) -> Result<(), String> {
             let (min, max) = match name.as_str() {
                 "first" | "last" | "all" => (0, 2),
                 "item" | "toLowerCase" | "toUpperCase" | "trim" | "trimStart" | "trimEnd"
-                | "toString" => (0, 0),
+                | "toString" | "toISOString" | "toMillis" | "toUnix" => (0, 0),
                 "includes" | "startsWith" | "endsWith" | "indexOf" => (1, 2),
                 "slice" | "substring" => (1, 2),
                 "split" => (0, 2),
@@ -628,6 +740,10 @@ fn check_call(callee: &Node, argc: usize) -> Result<(), String> {
                 "charAt" => (1, 1),
                 "padStart" | "padEnd" => (1, 2),
                 "join" => (0, 1),
+                "map" | "filter" | "find" | "some" | "every" => (1, 1),
+                "reduce" => (1, 2),
+                "toFormat" => (1, 1),
+                "plus" | "minus" => (2, 2),
                 _ => (0, MAX_ARGS),
             };
             if !(min..=max).contains(&argc) {
@@ -635,6 +751,7 @@ fn check_call(callee: &Node, argc: usize) -> Result<(), String> {
             }
             Ok(())
         }
+        Node::Lambda { .. } => Err("lambda must be passed to an array method".into()),
         _ => Err("unsupported dynamic function call".into()),
     }
 }
@@ -666,6 +783,11 @@ enum Val<'a> {
     Input,
     NodeMap,
     Node(String),
+    /// A key that does not exist. Distinct from JSON null so a missing field
+    /// cannot be bound as SQL NULL by accident.
+    Undef(String),
+    Date(DateTime<Utc>),
+    EnvMap,
 }
 
 impl Val<'_> {
@@ -676,8 +798,11 @@ impl Val<'_> {
             Self::Items(v) => Ok(Value::Array(
                 (0..v.len()).filter_map(|i| v.get(i)).collect(),
             )),
+            Self::Date(d) => Ok(Value::String(iso_string(&d))),
+            Self::Undef(path) => Err(format!("{path} 不存在（可用 ?? 提供默认值）")),
             Self::Input => Err("$input requires item, first(), last(), all(), or indexing".into()),
             Self::NodeMap => Err("$node requires a node name".into()),
+            Self::EnvMap => Err("$env requires a variable name".into()),
             Self::Node(_) => {
                 Err("node selector requires .item, .first(), .last(), or .all()".into())
             }
@@ -689,9 +814,19 @@ struct Evaluator<'a, 'b, 'c> {
     ctx: &'a Context<'b>,
     input: &'c [&'c Value],
     index: usize,
+    scope: Vec<(String, Value)>,
 }
 
 impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
+    fn new(ctx: &'a Context<'b>, input: &'c [&'c Value], index: usize) -> Self {
+        Self {
+            ctx,
+            input,
+            index,
+            scope: Vec::new(),
+        }
+    }
+
     fn current(&self) -> Value {
         self.input
             .get(self.index)
@@ -737,28 +872,31 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
                 Ok(Val::J(Value::Object(map)))
             }
             Node::Var(name) => self.var(name),
-            Node::Unary { op, expr } => {
-                let v = self.value(expr)?;
-                match op {
-                    '!' => Ok(Val::J(Value::Bool(!truthy(&v)))),
-                    '-' => {
-                        let n = to_number(&v)?;
-                        number_value(-n).map(Val::J)
-                    }
-                    '+' => {
-                        let n = to_number(&v)?;
-                        number_value(n).map(Val::J)
-                    }
-                    _ => Err("unsupported unary operator".into()),
+            Node::Unary { op, expr } => match op {
+                '!' => {
+                    let truthy_value = match self.eval(expr)? {
+                        Val::Undef(_) => false,
+                        other => truthy(&other.into_json()?),
+                    };
+                    Ok(Val::J(Value::Bool(!truthy_value)))
                 }
-            }
+                '-' => {
+                    let n = to_number(&self.value(expr)?)?;
+                    number_value(-n).map(Val::J)
+                }
+                '+' => {
+                    let n = to_number(&self.value(expr)?)?;
+                    number_value(n).map(Val::J)
+                }
+                _ => Err("unsupported unary operator".into()),
+            },
             Node::Binary { op, left, right } => self.binary(op, left, right),
             Node::Ternary {
                 cond,
                 then,
                 otherwise,
             } => {
-                let c = self.value(cond)?;
+                let c = self.loose(cond)?;
                 if truthy(&c) {
                     self.eval(then)
                 } else {
@@ -771,10 +909,10 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
                 optional,
             } => {
                 let receiver = self.eval(base)?;
-                if *optional && is_null_val(&receiver) {
+                if *optional && is_nullish(&receiver) {
                     return Ok(Val::J(Value::Null));
                 }
-                self.field(receiver, name)
+                self.field(base, receiver, name)
             }
             Node::Index {
                 base,
@@ -782,17 +920,18 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
                 optional,
             } => {
                 let receiver = self.eval(base)?;
-                if *optional && is_null_val(&receiver) {
+                if *optional && is_nullish(&receiver) {
                     return Ok(Val::J(Value::Null));
                 }
                 let key = self.value(index)?;
-                self.index(receiver, key)
+                self.index(base, receiver, key)
             }
             Node::Call {
                 callee,
                 args,
                 optional,
             } => self.call(callee, args, *optional),
+            Node::Lambda { .. } => Err("lambda must be passed to an array method".into()),
         }
     }
 
@@ -800,7 +939,18 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
         self.eval(node)?.into_json()
     }
 
+    // 宽松取值的场景（`==`、布尔判断）里，未定义等价于 null，和 JS 的 undefined 行为一致。
+    fn loose(&mut self, node: &Node) -> Result<Value, String> {
+        match self.eval(node)? {
+            Val::Undef(_) => Ok(Value::Null),
+            value => value.into_json(),
+        }
+    }
+
     fn var(&self, name: &str) -> Result<Val<'a>, String> {
+        if let Some((_, value)) = self.scope.iter().rev().find(|(n, _)| n == name) {
+            return Ok(Val::J(value.clone()));
+        }
         match name {
             "$json" => Ok(Val::J(self.current())),
             "$itemIndex" => Ok(Val::J(json!(self.index))),
@@ -811,6 +961,14 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
             "$execution" => Ok(Val::J(json!({ "id": self.ctx.execution_id }))),
             "$input" => Ok(Val::Input),
             "$node" => Ok(Val::NodeMap),
+            "$now" => Ok(Val::Date(Utc::now())),
+            "$today" => Ok(Val::J(Value::String(
+                Utc::now().format("%Y-%m-%d").to_string(),
+            ))),
+            "$env" => Ok(Val::EnvMap),
+            "$items" => {
+                Err("$items requires a node name, or no argument for the current input".into())
+            }
             "$" => Err("$ requires a node name argument".into()),
             _ => Err(format!("unsupported variable '{name}'")),
         }
@@ -819,24 +977,56 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
     fn binary(&mut self, op: &str, left: &Node, right: &Node) -> Result<Val<'a>, String> {
         match op {
             "&&" => {
-                let lv = self.value(left)?;
-                if !truthy(&lv) {
-                    Ok(Val::J(lv))
+                // undefined 在 JS 里是 falsy，但返回值仍是 undefined（绑定点才报错），
+                // 这样 `$json.a && $json.a.b` 不会悄悄变成 NULL。
+                let lv = self.eval(left)?;
+                if is_undef(&lv) {
+                    return Ok(lv);
+                }
+                let jv = lv.into_json()?;
+                if !truthy(&jv) {
+                    Ok(Val::J(jv))
                 } else {
                     self.eval(right)
                 }
             }
             "||" => {
-                let lv = self.value(left)?;
-                if truthy(&lv) {
-                    Ok(Val::J(lv))
+                let lv = self.eval(left)?;
+                if is_undef(&lv) {
+                    return self.eval(right);
+                }
+                let jv = lv.into_json()?;
+                if truthy(&jv) {
+                    Ok(Val::J(jv))
                 } else {
                     self.eval(right)
                 }
             }
+            "==" | "!=" => {
+                let a = self.loose(left)?;
+                let b = self.loose(right)?;
+                let eq = apply_binary("==", &a, &b)?;
+                Ok(Val::J(if op == "==" {
+                    eq
+                } else {
+                    Value::Bool(eq != Value::Bool(true))
+                }))
+            }
+            "===" | "!==" => {
+                let a = self.eval(left)?;
+                let b = self.eval(right)?;
+                let eq = match (is_undef(&a), is_undef(&b)) {
+                    (true, true) => true,
+                    (true, false) | (false, true) => false,
+                    _ => {
+                        apply_binary("===", &a.into_json()?, &b.into_json()?)? == Value::Bool(true)
+                    }
+                };
+                Ok(Val::J(Value::Bool(if op == "===" { eq } else { !eq })))
+            }
             "??" => {
                 let lv = self.eval(left)?;
-                if is_null_val(&lv) {
+                if is_nullish(&lv) {
                     self.eval(right)
                 } else {
                     Ok(lv)
@@ -850,7 +1040,7 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
         }
     }
 
-    fn field(&self, receiver: Val<'a>, name: &str) -> Result<Val<'a>, String> {
+    fn field(&self, base: &Node, receiver: Val<'a>, name: &str) -> Result<Val<'a>, String> {
         match receiver {
             Val::Input => match name {
                 "item" | "json" => Ok(Val::Item(json!({"json":self.current()}))),
@@ -871,22 +1061,36 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
                 }
                 _ => Err(format!("unsupported node property '{name}'")),
             },
-            Val::Item(v) => Ok(Val::J(v.get(name).cloned().unwrap_or_default())),
+            Val::Item(v) => match v.as_object().and_then(|map| map.get(name)) {
+                Some(v) => Ok(Val::J(v.clone())),
+                None => Ok(Val::Undef(format!("{}{name}", path_prefix(base)))),
+            },
             Val::Items(values) => match name {
                 "length" => Ok(Val::J(json!(values.len()))),
                 _ => Err(format!("unsupported item list property '{name}'")),
             },
+            Val::Undef(path) => Err(format!(
+                "{path} 不存在，无法继续取 .{name}（可用 ?? 提供默认值）"
+            )),
+            Val::Date(d) => date_field(&d, name).map(Val::J),
+            Val::EnvMap => match env_value(name)? {
+                Some(text) => Ok(Val::J(Value::String(text))),
+                None => Ok(Val::Undef(format!("$env.{name}"))),
+            },
             Val::J(v) => match name {
                 "length" if !v.is_object() => Ok(Val::J(length_value(&v))),
-                _ => Ok(Val::J(match v.as_object() {
-                    Some(map) => map.get(name).cloned().unwrap_or(Value::Null),
-                    None => Value::Null,
-                })),
+                _ => match v.as_object() {
+                    Some(map) => match map.get(name) {
+                        Some(value) => Ok(Val::J(value.clone())),
+                        None => Ok(Val::Undef(format!("{}{name}", path_prefix(base)))),
+                    },
+                    None => Ok(Val::J(Value::Null)),
+                },
             },
         }
     }
 
-    fn index(&self, receiver: Val<'a>, key: Value) -> Result<Val<'a>, String> {
+    fn index(&self, base: &Node, receiver: Val<'a>, key: Value) -> Result<Val<'a>, String> {
         match receiver {
             Val::Input => {
                 let i = index_key(&key)?;
@@ -894,7 +1098,9 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
                     .input
                     .get(i)
                     .map(|v| Val::Item(json!({"json":v})))
-                    .unwrap_or(Val::J(Value::Null)))
+                    .unwrap_or_else(|| {
+                        Val::Undef(format!("{}[{i}]", path_prefix(base).trim_end_matches('.')))
+                    }))
             }
             Val::NodeMap => {
                 let name = key
@@ -909,20 +1115,37 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
                         .get(i as usize)
                         .cloned()
                         .map(Val::Item)
-                        .unwrap_or(Val::J(Value::Null)))
+                        .unwrap_or_else(|| Val::Undef(format!("$('{name}')[{i}]"))))
                 } else {
                     Err("node selector only supports numeric indexing".into())
                 }
             }
-            Val::Item(v) => {
-                let json = v;
-                Ok(Val::J(index_json(&json, &key)))
-            }
+            Val::Item(v) => match index_present(&explicit_json(v), &key)? {
+                Some(value) => Ok(Val::J(value)),
+                None => Ok(Val::Undef(format!(
+                    "{}[{}]",
+                    path_prefix(base).trim_end_matches('.'),
+                    key_text(&key)
+                ))),
+            },
             Val::Items(values) => {
                 let i = index_key(&key)?;
-                Ok(values.get(i).map(Val::Item).unwrap_or(Val::J(Value::Null)))
+                Ok(values.get(i).map(Val::Item).unwrap_or_else(|| {
+                    Val::Undef(format!("{}[{i}]", path_prefix(base).trim_end_matches('.')))
+                }))
             }
-            Val::J(v) => Ok(Val::J(index_json(&v, &key))),
+            Val::Date(_) | Val::EnvMap | Val::Undef(_) => Err(format!(
+                "{} 不可用下标访问",
+                path_prefix(base).trim_end_matches('.')
+            )),
+            Val::J(v) => match index_present(&v, &key)? {
+                Some(value) => Ok(Val::J(value)),
+                None => Ok(Val::Undef(format!(
+                    "{}[{}]",
+                    path_prefix(base).trim_end_matches('.'),
+                    key_text(&key)
+                ))),
+            },
         }
     }
 
@@ -933,6 +1156,9 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
         optional_call: bool,
     ) -> Result<Val<'a>, String> {
         if let Node::Var(name) = callee {
+            if name == "$items" {
+                return self.items_fn(arg_nodes);
+            }
             let args = self.eval_args(arg_nodes)?;
             return match name.as_str() {
                 "Number" => {
@@ -957,12 +1183,167 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
             return Err("unsupported function call".into());
         };
 
+        if arg_nodes.iter().any(|n| matches!(n, Node::Lambda { .. })) {
+            let receiver = self.eval(base)?;
+            if (*optional || optional_call) && is_nullish(&receiver) {
+                return Ok(Val::J(Value::Null));
+            }
+            return self.call_lambda_method(receiver, name, arg_nodes, base);
+        }
+
         let receiver = self.eval(base)?;
-        if (*optional || optional_call) && is_null_val(&receiver) {
+        if (*optional || optional_call) && is_nullish(&receiver) {
             return Ok(Val::J(Value::Null));
         }
         let args = self.eval_args(arg_nodes)?;
         self.call_method(receiver, name, args)
+    }
+
+    // `$items()`, `$items("Node")`, `$items("Node", 0, 1)`. Argument-free form
+    // reads the current node input, which matches n8n's `$items()`.
+    fn items_fn(&mut self, arg_nodes: &[Node]) -> Result<Val<'a>, String> {
+        if arg_nodes.is_empty() {
+            return Ok(Val::Items(Items::Input(self.input)));
+        }
+        let args = self.eval_args(arg_nodes)?;
+        let node = args[0]
+            .as_str()
+            .ok_or("$items requires a string node name")?
+            .to_string();
+        let output = args.get(1).map(index_key).transpose()?.unwrap_or(0);
+        let run = args.get(2).map(index_key).transpose()?;
+        Ok(Val::Items(Items::Output(
+            self.ctx.node_items(&node, output, run)?,
+        )))
+    }
+
+    fn scope_bind(&mut self, params: &[String], values: &[Value]) {
+        for (name, value) in params.iter().zip(values.iter()) {
+            self.scope.push((name.clone(), value.clone()));
+        }
+    }
+
+    fn scope_drop(&mut self, count: usize) {
+        for _ in 0..count {
+            self.scope.pop();
+        }
+    }
+
+    fn lambda_items(&mut self, receiver: Val<'a>, base: &Node) -> Result<Vec<Value>, String> {
+        match receiver {
+            Val::J(Value::Array(items)) => Ok(items),
+            Val::Items(values) => Ok((0..values.len()).filter_map(|i| values.get(i)).collect()),
+            Val::Undef(path) => Err(format!("{path} 不存在（可用 ?? 提供默认值）")),
+            Val::Item(v) => match explicit_json(v) {
+                Value::Array(items) => Ok(items),
+                _ => Err(format!("{} 不是数组，不能用集合方法", path_prefix(base))),
+            },
+            Val::Date(_) | Val::EnvMap | Val::Input | Val::NodeMap | Val::Node(_) => {
+                Err(format!("{} 不是数组，不能用集合方法", path_prefix(base)))
+            }
+            Val::J(other) => Err(format!(
+                "{} 不是数组（实际是 {}），不能用集合方法",
+                path_prefix(base).trim_end_matches('.'),
+                type_name(&other)
+            )),
+        }
+    }
+
+    fn call_lambda_method(
+        &mut self,
+        receiver: Val<'a>,
+        name: &str,
+        arg_nodes: &[Node],
+        base: &Node,
+    ) -> Result<Val<'a>, String> {
+        let items = self.lambda_items(receiver, base)?;
+        if items.len() > MAX_ITER {
+            return Err(format!("集合方法最多处理 {MAX_ITER} 条元素"));
+        }
+        let Some(Node::Lambda { params, body }) =
+            arg_nodes.iter().find(|n| matches!(n, Node::Lambda { .. }))
+        else {
+            return Err("missing lambda argument".into());
+        };
+        let params = params.clone();
+
+        match name {
+            "map" => {
+                let mut out = Vec::with_capacity(items.len());
+                let mut remaining = MAX_RESULT_BYTES;
+                for (i, item) in items.iter().enumerate() {
+                    self.scope_bind(&params, &[item.clone(), json!(i)]);
+                    let result = self.value(body);
+                    self.scope_drop(params.len());
+                    let value = result?;
+                    remaining = remaining
+                        .checked_sub(value.to_string().len())
+                        .ok_or("map 结果超过 8 MiB")?;
+                    out.push(value);
+                }
+                Ok(Val::J(Value::Array(out)))
+            }
+            "filter" => {
+                let mut out = Vec::new();
+                for (i, item) in items.iter().enumerate() {
+                    self.scope_bind(&params, &[item.clone(), json!(i)]);
+                    let keep = self.value(body).map(|v| truthy(&v));
+                    self.scope_drop(params.len());
+                    if keep? {
+                        out.push(item.clone());
+                    }
+                }
+                Ok(Val::J(Value::Array(out)))
+            }
+            "find" => {
+                for (i, item) in items.iter().enumerate() {
+                    self.scope_bind(&params, &[item.clone(), json!(i)]);
+                    let hit = self.value(body).map(|v| truthy(&v));
+                    self.scope_drop(params.len());
+                    if hit? {
+                        return Ok(Val::J(item.clone()));
+                    }
+                }
+                Ok(Val::Undef("find() 没有匹配项".into()))
+            }
+            "some" | "every" => {
+                let want = name == "some";
+                let mut result = !want;
+                for (i, item) in items.iter().enumerate() {
+                    self.scope_bind(&params, &[item.clone(), json!(i)]);
+                    let hit = self.value(body).map(|v| truthy(&v));
+                    self.scope_drop(params.len());
+                    if hit? == want {
+                        result = want;
+                        break;
+                    }
+                }
+                Ok(Val::J(Value::Bool(result)))
+            }
+            "reduce" => {
+                let has_init = arg_nodes.len() > 1;
+                let mut acc = match arg_nodes.get(1) {
+                    Some(init) => Some(self.value(init)?),
+                    None => items.first().cloned(),
+                };
+                let start = if has_init { 0 } else { 1 };
+                for (i, item) in items.iter().enumerate().skip(start) {
+                    let _ = i;
+                    let Some(current) = acc.clone() else {
+                        break;
+                    };
+                    self.scope_bind(&params, &[current, item.clone()]);
+                    let next = self.value(body);
+                    self.scope_drop(params.len());
+                    acc = Some(next?);
+                }
+                match acc {
+                    Some(value) => Ok(Val::J(value)),
+                    None => Err("reduce 需要初始值，或数组不能为空".into()),
+                }
+            }
+            _ => Err(format!("method '{name}' does not take a lambda")),
+        }
     }
 
     fn eval_args(&mut self, nodes: &[Node]) -> Result<Vec<Value>, String> {
@@ -1031,23 +1412,33 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
                 _ => Err(format!("unsupported node method '{name}'")),
             },
             Val::Items(values) => match name {
-                "first" => Ok(values.get(0).map(Val::Item).unwrap_or(Val::J(Value::Null))),
+                "first" => Ok(values
+                    .get(0)
+                    .map(Val::Item)
+                    .unwrap_or_else(|| Val::Undef("first() 没有元素".into()))),
                 "last" => Ok(values
                     .get(values.len().saturating_sub(1))
                     .map(Val::Item)
-                    .unwrap_or(Val::J(Value::Null))),
+                    .unwrap_or_else(|| Val::Undef("last() 没有元素".into()))),
                 _ => Err(format!("unsupported item list method '{name}'")),
             },
             Val::Item(v) => call_json_method(explicit_json(v), name, args).map(Val::J),
             Val::J(v) => call_json_method(v, name, args).map(Val::J),
+            Val::Date(d) => date_method(d, name, args),
+            Val::Undef(path) => Err(format!("{path} 不存在（可用 ?? 提供默认值）")),
+            Val::EnvMap => Err("$env requires a variable name".into()),
             Val::NodeMap => Err("$node requires an index before calling methods".into()),
         }
     }
 }
 
-fn is_null_val(v: &Val<'_>) -> bool {
+fn is_undef(v: &Val<'_>) -> bool {
+    matches!(v, Val::Undef(_))
+}
+
+fn is_nullish(v: &Val<'_>) -> bool {
     match v {
-        Val::J(Value::Null) => true,
+        Val::J(Value::Null) | Val::Undef(_) => true,
         Val::Item(item) => explicit_json(item.clone()).is_null(),
         _ => false,
     }
@@ -1060,20 +1451,240 @@ fn explicit_json(v: Value) -> Value {
     }
 }
 
-fn index_json(v: &Value, key: &Value) -> Value {
-    match v {
-        Value::Array(items) => key
-            .as_u64()
-            .and_then(|i| items.get(i as usize))
-            .cloned()
-            .unwrap_or(Value::Null),
-        Value::Object(map) => key
-            .as_str()
-            .and_then(|k| map.get(k))
-            .cloned()
-            .unwrap_or(Value::Null),
-        _ => Value::Null,
+/// Human-readable location of a sub-expression, used in "field does not exist"
+/// messages. Returns a trailing dot so callers can append the member name.
+fn path_prefix(node: &Node) -> String {
+    match node {
+        Node::Var(name) => format!("{name}."),
+        Node::Field { base, name, .. } => format!("{}{name}.", path_prefix(base)),
+        Node::Index { base, index, .. } => {
+            format!(
+                "{}{}",
+                path_prefix(base).trim_end_matches('.'),
+                index_text(index)
+            )
+        }
+        _ => "表达式结果".to_string(),
     }
+}
+
+fn index_text(node: &Node) -> String {
+    match node {
+        Node::Lit(Value::String(s)) => format!("[{s:?}]"),
+        Node::Lit(Value::Number(n)) => format!("[{n}]"),
+        _ => "[…]".to_string(),
+    }
+}
+
+fn key_text(key: &Value) -> String {
+    match key {
+        Value::String(s) => format!("{s:?}"),
+        other => other.to_string(),
+    }
+}
+
+fn index_present(v: &Value, key: &Value) -> Result<Option<Value>, String> {
+    Ok(match v {
+        Value::Array(items) => match key.as_u64() {
+            Some(i) => items.get(i as usize).cloned(),
+            None => match to_number(key) {
+                Ok(n) if n >= 0.0 && n.fract() == 0.0 => items.get(n as usize).cloned(),
+                _ => return Err("array index must be a non-negative integer".into()),
+            },
+        },
+        Value::Object(map) => key.as_str().and_then(|k| map.get(k)).cloned(),
+        _ => None,
+    })
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "布尔",
+        Value::Number(_) => "数字",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
+}
+
+fn iso_string(d: &DateTime<Utc>) -> String {
+    d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+fn date_field(d: &DateTime<Utc>, name: &str) -> Result<Value, String> {
+    Ok(match name {
+        "year" => json!(d.year()),
+        "month" => json!(d.month()),
+        "day" => json!(d.day()),
+        "hour" => json!(d.hour()),
+        "minute" => json!(d.minute()),
+        "second" => json!(d.second()),
+        "timestamp" => json!(d.timestamp()),
+        "iso" => json!(iso_string(d)),
+        _ => {
+            return Err(format!(
+                "unsupported date property '{name}' (year/month/day/hour/minute/second/timestamp/iso)"
+            ));
+        }
+    })
+}
+
+fn date_shift(d: DateTime<Utc>, name: &str, args: &[Value]) -> Result<Val<'static>, String> {
+    let amount = to_number(args.first().unwrap_or(&Value::Null))? as i64;
+    let unit = args.get(1).map(js_string).unwrap_or_else(|| "days".into());
+    let sign = if name == "minus" { -1 } else { 1 };
+    let amount = amount * sign;
+
+    let shifted = match unit.trim_end_matches('s') {
+        "second" => d + Duration::seconds(amount),
+        "minute" => d + Duration::minutes(amount),
+        "hour" => d + Duration::hours(amount),
+        "day" => d + Duration::days(amount),
+        "week" => d + Duration::weeks(amount),
+        "month" | "year" => {
+            let months = if unit.trim_end_matches('s') == "year" {
+                amount.checked_mul(12).ok_or("date overflow")?
+            } else {
+                amount
+            };
+            let magnitude = months.unsigned_abs().min(u32::MAX as u64) as u32;
+            let step = chrono::Months::new(magnitude);
+            let moved = if months >= 0 {
+                d.checked_add_months(step)
+            } else {
+                d.checked_sub_months(step)
+            };
+            moved.ok_or("date overflow")?
+        }
+        other => return Err(format!("unsupported date unit '{other}'")),
+    };
+
+    Ok(Val::Date(shifted))
+}
+
+fn format_date(d: &DateTime<Utc>, pattern: &str) -> String {
+    let mut out = String::new();
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        let mut matched = false;
+        for (token, fmt) in [
+            ("yyyy", "%Y"),
+            ("SSS", "%.3f"),
+            ("MM", "%m"),
+            ("dd", "%d"),
+            ("HH", "%H"),
+            ("mm", "%M"),
+            ("ss", "%S"),
+        ] {
+            if let Some(tail) = rest.strip_prefix(token) {
+                out.push_str(&d.format(fmt).to_string());
+                rest = tail;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            let c = rest.chars().next().unwrap();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn date_method(d: DateTime<Utc>, name: &str, args: Vec<Value>) -> Result<Val<'static>, String> {
+    Ok(match name {
+        "toISOString" | "toString" => Val::J(Value::String(iso_string(&d))),
+        "toMillis" => Val::J(json!(d.timestamp_millis())),
+        "toUnix" => Val::J(json!(d.timestamp())),
+        "toFormat" => {
+            let pattern = args.first().map(js_string).unwrap_or_default();
+            if pattern.len() > 128 {
+                return Err("format pattern is too long".into());
+            }
+            Val::J(Value::String(format_date(&d, &pattern)))
+        }
+        "plus" | "minus" => date_shift(d, name, &args)?,
+        _ => return Err(format!("unsupported date method '{name}'")),
+    })
+}
+
+const ENV_DENY: [&str; 5] = ["RUSTFLOW_", "N8N_", "QUEUE_BULL_", "DATABASE_URL", "PG"];
+const ENV_SECRET: [&str; 6] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASS", "CRED"];
+
+/// `$env` is deny-by-default. Names must be whitelisted in
+/// RUSTFLOW_EXPR_ENV_ALLOW (exact name, `PREFIX_*`, or `*`), and names that look
+/// like secrets or belong to RustFlow itself are refused even then.
+fn env_name_forbidden(name: &str) -> Option<&'static str> {
+    let upper = name.to_ascii_uppercase();
+    if ENV_DENY.iter().any(|p| upper.starts_with(p)) {
+        return Some("本服务自用变量");
+    }
+    if ENV_SECRET.iter().any(|p| upper.contains(p)) {
+        return Some("敏感变量");
+    }
+    None
+}
+
+// $env.NAME 的名字如果是字面量，准入期就拒绝，而不是等到跑起来才 400。
+fn check_static_env(node: &Node) -> Result<(), String> {
+    let name = match node {
+        Node::Field { base, name, .. } if matches!(**base, Node::Var(ref v) if v == "$env") => {
+            Some(name.as_str())
+        }
+        Node::Index { base, index, .. } if matches!(**base, Node::Var(ref v) if v == "$env") => {
+            match &**index {
+                Node::Lit(Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some(name) = name {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("$env name must match [A-Za-z0-9_]".into());
+        }
+        if let Some(reason) = env_name_forbidden(name) {
+            return Err(format!("$env.{name} 被策略拒绝（{reason}）"));
+        }
+    }
+    for child in children_of(node) {
+        check_static_env(child)?;
+    }
+    Ok(())
+}
+
+fn env_value(name: &str) -> Result<Option<String>, String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err("$env name must match [A-Za-z0-9_]".into());
+    }
+    let upper = name.to_ascii_uppercase();
+    if let Some(reason) = env_name_forbidden(name) {
+        return Err(format!("$env.{name} 被策略拒绝（{reason}）"));
+    }
+
+    let allow = std::env::var("RUSTFLOW_EXPR_ENV_ALLOW").unwrap_or_default();
+    let permitted = allow
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .any(|entry| {
+            if entry == "*" {
+                return true;
+            }
+            match entry.strip_suffix('*') {
+                Some(prefix) => !prefix.is_empty() && upper.starts_with(prefix),
+                None => entry.eq_ignore_ascii_case(&upper),
+            }
+        });
+    if !permitted {
+        return Err(format!(
+            "$env.{name} 未放行（在 RUSTFLOW_EXPR_ENV_ALLOW 里加白名单）"
+        ));
+    }
+
+    Ok(std::env::var(name).ok())
 }
 
 fn index_key(v: &Value) -> Result<usize, String> {

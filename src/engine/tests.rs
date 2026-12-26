@@ -143,7 +143,7 @@ fn prepared_values_preserve_types_punctuation_and_null_positions() {
     };
     let input = json!({"body":{"ids":[7],"user.name":"O'Reilly, '); DROP TABLE example; --"},"备注":"","flag":true});
     let params = params::Parameters::parse(&json!(
-        "={{ [$json.body.ids[0], $json.body['user.name'], $json.missing, $json.备注, $json.flag, $itemIndex, $execution.id, $workflow.id, $workflow.name, null, \"a,b\"] }}"
+        "={{ [$json.body.ids[0], $json.body['user.name'], $json.missing ?? null, $json.备注, $json.flag, $itemIndex, $execution.id, $workflow.id, $workflow.name, null, \"a,b\"] }}"
     )).unwrap();
     let values = params.bind(&ctx, &[&input], true).unwrap();
     assert_eq!(
@@ -670,4 +670,179 @@ async fn each_mode_binds_original_index_and_preserves_explicit_mapping() {
     );
     flow["nodes"][1]["parameters"]["workflowInputs"]["value"] = json!([]);
     assert!(validate(&flow).is_err());
+}
+
+fn bind_expr(
+    flow: &Value,
+    foo: &crate::tasks::Broker,
+    input: &Value,
+    expr: &str,
+) -> Result<Vec<Vec<Value>>, String> {
+    let ctx = Context {
+        broker: foo,
+        workflow: flow,
+        credentials: &HashMap::new(),
+        execution_id: "90",
+        workflows: &crate::engine::NoWorkflows,
+        depth: 0,
+        lineage: None,
+    };
+    params::Parameters::parse(&json!(expr))
+        .map_err(|e| e.to_string())?
+        .bind(&ctx, &[input], false)
+}
+
+#[tokio::test]
+async fn missing_fields_fail_loudly_while_explicit_null_binds() {
+    let flow = graph();
+    let broker = crate::tasks::Broker::for_tests();
+    let input = json!({"id":7,"nul":null,"rows":[{"sku":"a"}]});
+    let bind = |e: &str| bind_expr(&flow, &broker, &input, e);
+
+    let error = bind("={{ $json.absent }}").unwrap_err();
+    assert!(error.contains("$json.absent"), "{error}");
+    let deep = bind("={{ $json.body.name }}").unwrap_err();
+    assert!(deep.contains("$json.body"), "{deep}");
+    let miss = bind("={{ $json.rows[4] }}").unwrap_err();
+    assert!(miss.contains("$json.rows[4]"), "{miss}");
+
+    assert_eq!(
+        bind("={{ $json.absent ?? 'dft' }}").unwrap(),
+        [[json!("dft")]]
+    );
+    assert_eq!(bind("={{ $json.nul }}").unwrap(), [[Value::Null]]);
+    assert_eq!(
+        bind("={{ $json.absent?.deep ?? null }}").unwrap(),
+        [[Value::Null]]
+    );
+}
+
+#[tokio::test]
+async fn lambdas_and_collection_methods_evaluate() {
+    let flow = graph();
+    let broker = crate::tasks::Broker::for_tests();
+    let input = json!({"rows":[{"sku":"a","qty":2},{"sku":"b","qty":0}]});
+    let bind = |e: &str| bind_expr(&flow, &broker, &input, e).unwrap();
+
+    assert_eq!(
+        bind("={{ $json.rows.filter(r => r.qty > 1).map(r => r.sku).join('-') }}"),
+        [[json!("a")]]
+    );
+    assert_eq!(
+        bind("={{ $json.rows.map((r, i) => i + ':' + r.sku).join(',') }}"),
+        [[json!("0:a,1:b")]]
+    );
+    assert_eq!(
+        bind("={{ $json.rows.reduce((acc, r) => acc + r.qty, 0) }}"),
+        [[json!(2)]]
+    );
+    assert_eq!(
+        bind("={{ $json.rows.some(r => r.qty > 1) }}"),
+        [[json!(true)]]
+    );
+    assert_eq!(
+        bind("={{ $json.rows.every(r => r.qty > 1) }}"),
+        [[json!(false)]]
+    );
+    assert_eq!(
+        bind("={{ $json.rows.find(r => r.sku === 'b').qty }}"),
+        [[json!(0)]]
+    );
+    assert!(
+        bind_expr(
+            &flow,
+            &broker,
+            &input,
+            "={{ $json.rows.find(r => r.sku === 'z') }}"
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn now_and_today_expose_dates() {
+    let flow = graph();
+    let broker = crate::tasks::Broker::for_tests();
+    let input = json!({});
+    let bind = |e: &str| bind_expr(&flow, &broker, &input, e).unwrap()[0][0].clone();
+
+    let day = bind("={{ $now.toFormat('yyyy-MM-dd') }}");
+    assert_eq!(day.as_str().unwrap().len(), 10, "{day}");
+    let iso = bind("={{ $now.toISOString() }}");
+    let iso = iso.as_str().unwrap();
+    assert!(iso.contains('T') && iso.ends_with('Z'), "{iso}");
+    assert_eq!(bind("={{ $today }}").as_str().unwrap().len(), 10);
+    assert!(bind("={{ $now.toUnix() }}").as_i64().unwrap() > 1_700_000_000);
+    assert_eq!(
+        bind("={{ $now.plus(1, 'days').toUnix() - $now.toUnix() }}"),
+        json!(86400)
+    );
+    assert_eq!(bind("={{ $now.year >= 2024 }}"), json!(true));
+}
+
+#[tokio::test]
+async fn environment_variables_need_an_explicit_allowlist() {
+    let flow = graph();
+    let broker = crate::tasks::Broker::for_tests();
+    let input = json!({});
+    let error = bind_expr(&flow, &broker, &input, "={{ $env.RF_TEST_DENIED_VAR }}").unwrap_err();
+    assert!(error.contains("未放行"), "{error}");
+    let secret = bind_expr(&flow, &broker, &input, "={{ $env.DB_PASSWORD }}").unwrap_err();
+    assert!(secret.contains("策略"), "{secret}");
+
+    // SAFETY: the variable is unique to this test and only read through $env.
+    unsafe { std::env::set_var("RUSTFLOW_EXPR_ENV_ALLOW", "RF_TEST_ONLY_VAR") };
+    unsafe { std::env::set_var("RF_TEST_ONLY_VAR", "hello") };
+    let ok = bind_expr(&flow, &broker, &input, "={{ $env.RF_TEST_ONLY_VAR }}").unwrap();
+    assert_eq!(ok, [[json!("hello")]]);
+    unsafe { std::env::remove_var("RUSTFLOW_EXPR_ENV_ALLOW") };
+    unsafe { std::env::remove_var("RF_TEST_ONLY_VAR") };
+}
+
+#[tokio::test]
+async fn undefined_is_falsy_but_binding_still_fails() {
+    let flow = graph();
+    let broker = crate::tasks::Broker::for_tests();
+    let input = json!({"id":"x","nul":null});
+    let bind = |e: &str| bind_expr(&flow, &broker, &input, e);
+
+    assert_eq!(
+        bind("={{ $json.absent || 'alt' }}").unwrap(),
+        [[json!("alt")]]
+    );
+    assert_eq!(bind("={{ $json.absent ? 1 : 2 }}").unwrap(), [[json!(2)]]);
+    assert_eq!(bind("={{ !$json.absent }}").unwrap(), [[json!(true)]]);
+    assert_eq!(
+        bind("={{ $json.absent == null }}").unwrap(),
+        [[json!(true)]]
+    );
+    assert_eq!(
+        bind("={{ $json.absent === null }}").unwrap(),
+        [[json!(false)]]
+    );
+    assert_eq!(bind("={{ $json.nul == null }}").unwrap(), [[json!(true)]]);
+    // `&&` 返回未定义本身，绑定点照旧报错，不会被悄悄写成 NULL
+    let error = bind("={{ $json.absent && 'x' }}").unwrap_err();
+    assert!(error.contains("$json.absent"), "{error}");
+}
+
+#[tokio::test]
+async fn http_urls_accept_templates_but_reject_authority_changes() {
+    let mut flow = json!({
+        "name":"http",
+        "nodes":[{"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                 {"name":"Hook","type":"n8n-nodes-base.httpRequest","parameters":{
+                     "method":"GET","url":"=https://api.example.com/jobs/{{ $json.id }}","sendBody":false}}],
+        "connections":{"Start":{"main":[[{"node":"Hook","type":"main","index":0}]]}}
+    });
+    validate(&flow).unwrap();
+    for bad in [
+        "https://api.example.com/a b",
+        "https://user:pw@api.example.com/x",
+        "ftp://api.example.com/x",
+        "file:///etc/passwd",
+    ] {
+        flow["nodes"][1]["parameters"]["url"] = json!(bad);
+        assert!(validate(&flow).is_err(), "{bad}");
+    }
 }

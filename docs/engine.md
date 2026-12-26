@@ -35,7 +35,7 @@ ORDER BY event_id;
 
 ## 参数映射
 
-SQL 正文使用 `$1`、`$2` 等占位符，值来自 `parameters.options.queryReplacement`。绑定顺序从左至右。按 PostgreSQL 语法，单引号里的 `'$1'` 始终是文本，不能绑定，`treatQueryParametersInSingleQuotesAsText` 不改变这一行为。预先解析模板，所以输入数据中的逗号、引号和花括号都保留原值。缺失字段、越界下标和 JSON null 会绑定为 SQL NULL。对必填字段，建议在表上设置非空约束。
+SQL 正文使用 `$1`、`$2` 等占位符，值来自 `parameters.options.queryReplacement`。绑定顺序从左至右。按 PostgreSQL 语法，单引号里的 `'$1'` 始终是文本，不能绑定，`treatQueryParametersInSingleQuotesAsText` 不改变这一行为。预先解析模板，所以输入数据中的逗号、引号和花括号都保留原值。JSON null 绑定为 SQL NULL；**缺失字段和越界下标不再当 NULL**，而是在该节点报 `NodeOperationError` 并给出路径（例如 `$json.absent 不存在（可用 ?? 提供默认值）`），所以拼错字段名不会写进一行 NULL 还显示成功。
 
 | 参数示例 | 含义 |
 | --- | --- |
@@ -50,10 +50,12 @@ SQL 正文使用 `$1`、`$2` 等占位符，值来自 `parameters.options.queryR
 | `={{ $json.id.toUpperCase() + "-" + $itemIndex }}` | 方法调用与拼接 |
 | `={{ $node["Read"].json.id }}` | 按配对关系引用上游节点的输出 |
 | `={{ $json.note ?? "" }}` | 缺失字段兜底 |
+| `={{ $json.rows.map(r => r.sku).join("-") }}` | 箭头函数与集合方法 |
+| `={{ $now.minus(7, "days").toFormat("yyyy-MM-dd") }}` | 日期运算 |
 
 支持 `$input.item.json` 作为 `$json` 的别名。单值属性（`Set` 的值、`If` 的左右值、`HTTP` 的 `jsonBody`、子流程输入映射）只产出一个值，不会把数组摊成多个参数；需要多个参数时用 SQL 的 `queryReplacement`。
 
-完整语法、内置变量、方法白名单、各项上限以及**与 n8n 的差异清单**见[表达式语言](expressions.md)。三条最常用边界：日期时间（`$now`）、环境变量（`$env`）、集合函数（`$items()`）**不支持**，请用 SQL 的 `now()`、凭据或 Code 节点；缺失字段**静默返回 `null`**，绑定成 SQL NULL，必填字段请写 `??` 兜底或在表上加非空约束；HTTP 节点的 `url` 必须是静态字符串，不支持插值。
+完整语法、内置变量、方法白名单、各项上限以及**与 n8n 的差异清单**见[表达式语言](expressions.md)。三条最常用边界：环境变量 `$env` **默认全部拒绝**，要在 worker 上配 `RUSTFLOW_EXPR_ENV_ALLOW` 白名单，且名字里带 `KEY`/`TOKEN`/`SECRET`/`PASSWORD` 的永久拒绝、保存时即 400——凭据仍然只走凭据；缺失字段**直接报错**，显式 `null` 才是 NULL，可能缺失的字段写 `?? 默认值`；HTTP 节点的 `url` 支持 `=https://api/jobs/{{ $json.id }}` 这类模板，但每个 item 解析出来的 scheme、凭据和 origin 都单独校验，origin 必须在 `RUSTFLOW_HTTP_ORIGINS` 里，任何一跳重定向都直接失败。
 
 请把凭据放在凭据接口，工作流仅引用 ID 或名称。提供 ID 时按 ID 查找，未提供时才按名称查找。
 
@@ -120,4 +122,4 @@ SQL 正文使用 `$1`、`$2` 等占位符，值来自 `parameters.options.queryR
 
 ## 脚本和网络边界
 
-Code 支持 JavaScript、Python 和 Rhai，分别使用 QuickJS、系统 Python 3 和 Rust 内嵌 Rhai。独立 Runner 为脚本启动临时进程。JavaScript 只实现有限的 n8n 数据访问接口，不提供 Node.js 模块和任意 npm 依赖。Python 的导入和系统调用受限。部署时应隔离 Runner 的系统用户、网络与挂载目录。HTTP Request 默认关闭，在 worker 上用 `RUSTFLOW_HTTP_ORIGINS` 显式允许需要访问的来源。在 regular 模式下将配置放在 master 上。
+Code 支持 JavaScript、Python 和 Rhai，分别使用 QuickJS、系统 Python 3 和 Rust 内嵌 Rhai。独立 Runner 为脚本启动临时进程。JavaScript 只实现有限的 n8n 数据访问接口，不提供 Node.js 模块和任意 npm 依赖。Python 的导入和系统调用受限。部署时应隔离 Runner 的系统用户、网络与挂载目录。HTTP Request 默认关闭，在 worker 上用 `RUSTFLOW_HTTP_ORIGINS` 显式允许需要访问的来源；URL 可以静态，也可以是 `={{ }}` 模板，校验发生在每一条解析结果上，而不是模板字符串上。在 regular 模式下将配置放在 master 上。

@@ -1,14 +1,16 @@
 # 表达式语言
 
-节点参数里以 `=` 开头的字符串是表达式。RustFlow 0.5 的表达式是**自研的受限文法**，由 `src/engine/params/expr.rs` 解析成语法树后在 worker 内求值：不发请求、不起脚本进程、不做字符串拼接 SQL。它不是 JavaScript 解释器，也不是 `eval`。
+节点参数里以 `=` 开头的字符串是表达式。RustFlow 0.6 的表达式是**自研的受限文法**，由 `src/engine/params/expr.rs` 解析成语法树后在 worker 内求值：不发请求、不起脚本进程、不做字符串拼接 SQL。它不是 JavaScript 解释器，也不是 `eval`。
 
 从头到尾只有三件事：解析、取值、绑定成 `$n` 参数。SQL 里的 `{{ }}` 永远不会被拼进语句文本。
+
+0.6 的两处语义变化：**缺失字段不再静默变 NULL，而是报错**（`undefined` 语义）；**补上了 `$now` / `$today` / `$env` / `$items()` / 箭头函数与集合方法**。
 
 ## 两种上下文
 
 | 上下文 | 入口 | 规则 |
 | --- | --- | --- |
-| 单值属性（`Set` 的值、`If` 的左右值、`HTTP` 的 `jsonBody`、子流程的 `workflowInputs.value`） | `Parameters::fields` | 一个属性只产出一个值。**不会**把数组摊平成多个参数 |
+| 单值属性（`Set` 的值、`If` 的左右值、`HTTP` 的 `jsonBody` 与 `url`、子流程的 `workflowInputs.value`） | `Parameters::fields` | 一个属性只产出一个值。**不会**把数组摊平成多个参数 |
 | SQL 参数（`options.queryReplacement`） | `Parameters::parse` | 支持 `a, b` 逗号列表、`[...]` JSON 数组，以及 `{{ }}` 逐项展开；SQL 模式才是“多条参数”的唯一入口 |
 
 同一句 SQL 的两个绑定值不能靠数组变多——那是 `field_mode_does_not_expand_syntactic_list` 这条单测在守的边界。
@@ -23,16 +25,17 @@
 
 | 级别 | 运算符 | 说明 |
 | --- | --- | --- |
-| 1 | `cond ? a : b` | 三元，`cond` 为真取 `a` |
-| 2 | `??` | 左值为 `null` 时取右值 |
-| 3 | `\|\|` | 左值真则返回左值，否则返回右值（返回**值**，不是布尔） |
-| 4 | `&&` | 同上，短路 |
-| 5 | `==` `!=` `===` `!==` | `==` 宽松比较，`===` 严格比较 |
-| 6 | `<` `<=` `>` `>=` | 两侧都是字符串按字典序，否则转数字 |
-| 7 | `+` `-` | `+` 任一侧是字符串则拼接，否则数值相加 |
-| 8 | `*` `/` `%` | 除数为 0 直接报错（不像 JS 得到 `Infinity`） |
-| 9 | `!` `-` `+` | 一元 |
-| 10 | `.name` `[expr]` `(args)` `?.name` `?.[expr]` `?.(args)` | 后缀，支持可选链 |
+| 1 | `r => expr`、`(a, b) => expr` | 箭头函数，只能作为数组方法的实参（最多 2 个形参） |
+| 2 | `cond ? a : b` | 三元，`cond` 为真取 `a` |
+| 3 | `??` | 左值为 `null` **或未定义**时取右值 |
+| 4 | `\|\|` | 左值真则返回左值，否则返回右值（返回**值**，不是布尔） |
+| 5 | `&&` | 同上，短路 |
+| 6 | `==` `!=` `===` `!==` | `==` 宽松比较，`===` 严格比较 |
+| 7 | `<` `<=` `>` `>=` | 两侧都是字符串按字典序，否则转数字 |
+| 8 | `+` `-` | `+` 任一侧是字符串则拼接，否则数值相加 |
+| 9 | `*` `/` `%` | 除数为 0 直接报错（不像 JS 得到 `Infinity`） |
+| 10 | `!` `-` `+` | 一元 |
+| 11 | `.name` `[expr]` `(args)` `?.name` `?.[expr]` `?.(args)` | 后缀，支持可选链 |
 
 示例：
 
@@ -43,6 +46,8 @@
 ={{ $json.note ?? "" }}
 ={{ $json.rows[0]['商品 名'] }}
 ={{ $json.body?.items?.[0]?.sku }}
+={{ $json.rows.filter(r => r.qty > 1).map(r => r.sku).join("-") }}
+={{ $json.items.reduce((acc, i) => acc + i.amount, 0) }}
 ```
 
 SQL 参数模式还支持数组与列表写法（单值属性不支持）：
@@ -51,6 +56,28 @@ SQL 参数模式还支持数组与列表写法（单值属性不支持）：
 =[{{ $json.id }}, 42]
 ={{ $json.id }}, {{ $json.status }}
 ```
+
+## 未定义值（0.6 的语义）
+
+取一个不存在的字段、越界下标、`find()` 没有命中、`first()` 取空列表，得到的都是**未定义**，不是 `null`。
+
+未定义一路传到绑定点就会报错，错误信息带完整路径：
+
+```
+$json.absent 不存在（可用 ?? 提供默认值）
+$json.body 不存在，无法继续取 .name（可用 ?? 提供默认值）
+$json.rows[9] 不存在（可用 ?? 提供默认值）
+```
+
+于是 `INSERT ... VALUES ($1)` 不会再因为字段拼错而写进一行 NULL 却报 success——这类事故在 0.5 里是静默的。
+
+三条配套规则：
+
+1. **JSON 里显式的 `null` 仍然绑定成 NULL。** 只有"根本没有这个键"才报错。`{"a": null}` 与 `{}` 是两件事。
+2. `??` 和可选链 `?.` 把"未定义"和"null"都当空值处理，所以 `$json.absent ?? 0`、`$json.a?.b` 都是安全的。
+3. 布尔语境按 JS 处理未定义：`$json.absent || 'alt'` 得 `'alt'`，`$json.absent ? a : b` 走 `b`，`!$json.absent` 为 `true`，`$json.absent == null` 为 `true`（`=== null` 仍为 `false`）。唯一例外是 `&&`：它返回的是"未定义"本身，绑定点照样报错，不会被悄悄写成 NULL。
+
+想在结果里保留一个可空列，就显式写 `null` 或 `?? null`，不要把"忘了这个字段"交给运气。
 
 ## 内置变量
 
@@ -62,9 +89,36 @@ SQL 参数模式还支持数组与列表写法（单值属性不支持）：
 | `$workflow.id` / `$workflow.name` | 当前工作流 |
 | `$execution.id` | 当前执行 ID |
 | `$input.item.json` / `$input.first()` / `$input.last()` / `$input.all()` | 本节点输入批次；`.all()[i]` 按下标取 |
+| `$items()` | 本节点输入的全部项，元素是 `{json}`，可继续 `.map()` / `.filter()` / `.length` |
+| `$items("节点名")` / `$items("节点名", 输出端口, 运行序号)` | 指定上游节点某次运行的产出 |
 | `$node["节点名"].json` / `.item` | 上游节点的输出。取值走配对关系（见下节） |
 | `$( "节点名" ).json` | 与 `$node["节点名"]` 等价 |
+| `$now` | 当前 UTC 时间，见下方日期方法 |
+| `$today` | 当前日期，`yyyy-MM-dd` 字符串 |
+| `$env.NAME` | 环境变量，**默认全部拒绝**，需白名单 |
 | `Number(x)` / `String(x)` | 显式转换 |
+
+### `$now` 与日期
+
+`$now` 是 DateTime 值，不参与 `+` 运算，用方法读：
+
+| 成员 | 结果 |
+| --- | --- |
+| `$now.toISOString()` | `2026-12-26T14:57:03.912Z` |
+| `$now.toUnix()` / `$now.toMillis()` | 秒 / 毫秒时间戳 |
+| `$now.toFormat("yyyy-MM-dd HH:mm")` | 按 token 格式化：`yyyy` `SSS` `MM` `dd` `HH` `mm` `ss` |
+| `$now.plus(7, "days")` / `$now.minus(1, "month")` | 平移，单位 `second/minute/hour/day/week/month/year`（可带复数 `s`），月份走自然月加减 |
+| `$now.year` `month` `day` `hour` `minute` `second` `timestamp` `iso` | 只读属性 |
+
+### `$env` 白名单
+
+默认一律拒绝。放开某个变量要在 worker 上配 `RUSTFLOW_EXPR_ENV_ALLOW`，逗号分隔，支持精确名、`PREFIX_*` 前缀和 `*`：
+
+```
+RUSTFLOW_EXPR_ENV_ALLOW="REGION,SHOP_*,CURRENCY"
+```
+
+即便写进白名单，以下也永远拒绝：`RUSTFLOW_*`、`N8N_*`、`QUEUE_BULL_*`、`DATABASE_URL`、`PG*`，以及名字里含 `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / `PASS` / `CRED` 的变量。这类名字在**保存工作流时**就 400，不会等到执行。凭据仍然只走凭据，不进表达式。
 
 ## 方法与属性
 
@@ -73,10 +127,12 @@ SQL 参数模式还支持数组与列表写法（单值属性不支持）：
 | 类别 | 成员 |
 | --- | --- |
 | 字符串 | `toLowerCase` `toUpperCase` `trim` `trimStart` `trimEnd` `includes` `startsWith` `endsWith` `indexOf` `slice` `substring` `split` `replace` `replaceAll` `concat` `charAt` `padStart` `padEnd` `toString` `join` |
+| 数组 | `map` `filter` `find` `some` `every` `reduce` `join`（前六个收箭头函数） |
 | 批次 | `first()` `last()` `all()` `item`（`first`/`last`/`all` 可带下标参数） |
-| 长度 | `.length`（字符串、数组） |
+| 日期 | `toISOString` `toUnix` `toMillis` `toFormat` `plus` `minus` |
+| 长度 | `.length`（字符串、数组、`$items()`；对象没有 `.length`） |
 
-参数个数按上表校验，超了报 `wrong number of arguments`。
+参数个数按上表校验，超了报 `wrong number of arguments`。集合方法每次调用最多迭代 10000 项、结果最大 8 MiB，超了直接报错而不是把 worker 拖死。
 
 ## 跨节点取值与配对
 
@@ -104,34 +160,37 @@ SQL 参数模式还支持数组与列表写法（单值属性不支持）：
 | 运算符/括号类字符 | 256 个 | 准入失败 `expression too complex` |
 | 模板预扫描的括号与访问链深度 | 64 层 | 准入失败 |
 | 一个模板串内的 `{{ }}` | 64 个 | 准入失败 |
+| 箭头函数形参 | 2 个 | 准入失败 |
+| 单次集合方法迭代 | 10000 项 | 执行失败 |
 | 单次绑定 | 256 个参数、1024 个表达式、100000 个值、8 MiB | 准入或执行失败 |
 | 单条求值结果 | 序列化后 8 MiB | 执行失败 |
 
-所有语法错误在**保存工作流时**报 400，不会留到执行期才炸。
+所有语法错误在**保存工作流时**报 400，不会留到执行期才炸。运行期才会出现的是值相关错误：未定义路径、除零、下标非整数、`$env` 未放行。
 
 ## 与 n8n 的差异
 
 表达式是子集，不是兼容层。已知差异：
 
-| 项 | n8n | RustFlow 0.5 |
+| 项 | n8n | RustFlow 0.6 |
 | --- | --- | --- |
 | 引擎 | 真 JS（沙箱 + `tournament` 改写） | 自研文法 + 白名单 |
-| 日期时间 | `$now`、`$today`、`$now.minus(7,'days')` | **不支持**，请用 SQL 的 `now()` 或 Code 节点 |
-| 环境变量 | `$env`、`$vars` | **不支持**，请放凭据或节点参数 |
-| 集合函数 | `$items("Node")`、`$jmespath()`、`$if()` | **不支持**；跨节点请写 `$node["Node"].all()` |
-| 数组方法 | `.map()`、`.filter()`、箭头函数 | **不支持** |
-| 缺失字段 | 得到 `undefined`，多数节点会报错 | **静默返回 `null`**，绑定成 SQL NULL |
-| HTTP URL | 支持 `{{ }}` 插值 | **不支持**，URL 必须是静态字符串 |
+| 日期时间 | `$now`、`$today`、`$now.minus(7,'days')` | 支持同一组写法（UTC，格式化 token 是子集） |
+| 环境变量 | `$env`、`$vars` | 支持 `$env`，但默认全拒、要白名单，敏感名准入即拒 |
+| 集合函数 | `$items("Node")`、`$jmespath()`、`$if()` | 支持 `$items()` / `$items("Node", out, run)`；无 JMESPath |
+| 数组方法 | `.map()`、`.filter()`、箭头函数 | 支持，但只有白名单里的六个，且不支持任意函数体 |
+| 缺失字段 | 得到 `undefined`，多数节点报错 | **报错**（带路径），`??` / `?.` 可兜底 |
+| HTTP URL | 支持 `{{ }}` 插值 | 支持单表达式或模板，每个 item 各自校验来源 |
 | `+`、`/` 边界 | 除 0 得 `Infinity` | 除 0 报错 |
+| 变量赋值 | Code 节点里任意 JS | 不支持，表达式无副作用 |
 
-缺失字段返回 `null` 这一条最需要注意：`INSERT ... VALUES ($1)` 遇到不存在的字段会写进 NULL 而执行状态仍是 success。对可能缺失的字段一律写 `?? 默认值`，或先用 `If` 节点判空。严格报错模式尚未提供。
+缺失字段报错这一条是 0.6 的核心取舍：宁可让一次执行红掉，也不要往库里写一行 NULL。对"确实可能没有"的字段写 `?? 默认值`，对"必须有"的字段让它报错。
 
 需要真正的任意计算时，用 Code 节点（QuickJS / Python / Rhai），不要指望表达式。
 
 ## 迁移建议
 
 1. SQL 里不要拼字符串，保留 `$1, $2`，值走 `options.queryReplacement`。
-2. `{{ $json.a * 100 }}` 这类运算现在可以直接写；`{{ $now }}` 这类换 `now()` 或 Code。
-3. 跨节点引用优先 `$node["上游"].json`；需要整批数据时 `$node["上游"].all()`。
-4. 可能不存在的字段加 `??`，别依赖静默 NULL。
-5. HTTP 动态路径要么改成一个静态模板 + body 传参，要么在 Code 节点里发请求。
+2. 从 0.5 升上来时先搜 `={{ $json.`，把可能缺失的字段补 `??`；剩下的报错就是原来被静默写进 NULL 的那些。
+3. 跨节点引用优先 `$node["上游"].json`；需要整批数据时 `$node["上游"].all()` 或 `$items("上游")`。
+4. 日期算账直接用 `$now.minus(7, "days").toFormat("yyyy-MM-dd")`，不必再绕 SQL `now()`。
+5. HTTP 动态路径可以直接写 `=https://api/jobs/{{ $json.id }}`，但每条解析出来的 origin 都必须在 `RUSTFLOW_HTTP_ORIGINS` 里。

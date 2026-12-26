@@ -341,3 +341,52 @@ RF_URL=http://127.0.0.1:20868 N8N_API_KEY="$(./scripts/v4.sh key)" python3 tests
 3. `$vars`、对象 `.length`、`$input.context`。
 4. HTTP 的 `options.redirect`（跟随重定向在设计上不开）、`options.proxy`、multipart/`binaryData` 请求体。
 5. 节点仍然是 12 种，n8n 生态里的其余节点（`switch`、`merge`、`splitInBatches`、`filter`、`function`、`wait`、`ftp`、`emailSend`、`slack`、`googleSheets` 等）没进。
+
+## 0.7.1：外部兼容性报告评审与纯 `=` 前缀修复
+
+一份外部（第三方 agent 跑的）n8n 兼容性报告给了 35 例用例，0.7.0 上 32 过 3 挂，挂的三条是同一个根因。这一节记录复现、定位、修复和复验。
+
+### 报告结论与核对
+
+| 报告项 | 我的核对 |
+| --- | --- |
+| B12 `=$json.name` 期望 `alice`，实际原样输出 `=$json.name` 且执行 success | 成立。静默数据错误，比报错更糟 |
+| B13 `=$node["Start"].json.name` 原样直通 | 成立 |
+| B14 `=$json.price * $json.qty`（`type=number`）失败 `expected a number` | 成立，是同一根因的连带症状 |
+| 报告称“与自家文档 `docs/expressions.md` 开头矛盾” | 成立：文档说以 `=` 开头即表达式，实现只认含 `{{ }}` 的 |
+| 其它 32 例（导入兼容 8/8、节点行为 4/4、API 形状 7/7、表达式其余 12 例） | 复跑一致，无假阳性 |
+
+根因在 `src/engine/params.rs` 的 `Parameters::fields()`：入口过滤条件是 `s.contains("{{")`，纯 `=` 前缀根本进不了表达式路径，被当字面量原样吐出。
+
+### 修复
+
+两处，都在 `src/engine/params.rs`：
+
+1. `fields()` 的入口条件改成 `s.contains("{{") || s.trim().starts_with('=')`。`fields()` 是**所有单值属性**的共同入口——`Set` 的值、`If` 的左右值、`HTTP` 的 `jsonBody` / `url` / 查询参数 / 自定义头、子流程的 `workflowInputs.value`——所以一处放宽就全覆盖。
+2. `parse_parameter_text()` 的 `count == 0` 分支补上 `has_equals` 走 `Expr::parse`；解析失败时报错明确写出“`=` 前缀按表达式解析，但这不像是表达式”，而不是把 `=` 悄悄删掉当文本。
+
+刻意**没有**跟着放宽的两处：`parse_value()`（JSON 数组里的字符串元素，`{"ids": ["=a"]}` 仍是字面量）、`Parameters::parse()` 的列表展开逻辑（`=[1,2]` 在 `queryReplacement` 里仍然是两个 `$n`）。
+
+### 新增/受影响的断言
+
+| 测试 | 断言 |
+| --- | --- |
+| `plain_equals_prefix_without_braces_is_an_expression`（params.rs） | `=$json.name` / `=$json.price * $json.qty` / `= $json.name` 都进表达式；`plain text` 仍是字面量；`=hello` 报错且报错里有“表达式” |
+| `plain_equals_prefix_evaluates_like_the_braced_form`（engine） | 四种写法（字段、算术、下标、`$if`）纯前缀与花括号结果**完全相等**；算术结果是数字 `15` 而非 `"15"` |
+| `sub_workflow_mapping_accepts_the_plain_prefix_form`（engine） | 子流程入参映射 `=$json.price` 逐项求值，得 `[10, 20]` |
+
+### 门禁与实测
+
+- `cargo fmt --all -- --check` 通过；`cargo clippy --locked --all-targets -- -D warnings` 通过。
+- `cargo test --locked --bins`：**75 passed / 0 failed / 4 ignored**（0.7.0 是 72，本轮 +3）。
+- `tests/cluster.py`：**27 项全绿**（Redis 队列、多 worker、task runner、路由回滚、无 Redis 退化）。
+- 外部报告那套脚本（复制到 `/tmp` 改 `BASE`/`KEY`，不动用户的文件）在 0.7.1 上重跑：**35/35 通过**，B12–B14 由 FAIL 转 PASS；`ntest_expr_forms.py` 的 T1–T8 全过（`=$json.name`、`=$json.price * $json.qty`、`=$node[...]` 与花括号写法结果一致）。
+- 线上探针 `probe_plain_eq.py`（10 项全过）：Set 纯前缀字符串 `alice`、数字 `15`（int，不是字符串）、模板混合 `user alice #0` 不变、`a=b 不是表达式` 仍是字面量、`hello` 仍是字面量、If 纯前缀数字比较走真分支、HTTP 纯前缀 JSON body 得到对象 `{"n":5,"name":"alice"}`、查询参数 `?who=alice`、自定义头 `x-who: alice`、`=hello` 保存期 400（报错 `Bad: '=' 前缀按表达式解析，但这不像是表达式：unsupported variable or function 'hello'（要字面量 '=' 请写成 ={{ '=...' }}）`）。
+- 回归：`probe_http.py` 16/16、`probe_expr07.py` 14 项输出不变（含 `SQL 列表仍然展开` 那条故意报错）。
+
+### 这一版踩到的坑
+
+1. 第一版只改了 `fields()` 的入口，忘了 `parse_parameter_text` 的 `count == 0` 分支，结果 `=` 被 strip 掉后落成字面量 `$json.name`——比原来更糟（原来至少 `=` 还在）。`k` 型半成品必须一次改完，不能只改过滤条件。
+2. 单测里 `unwrap_err()` 编译不过：`Parameters` 没实现 `Debug`。改成 `match` 而不是给类型加 `derive(Debug)`，避免为了写测试去改公共类型的 trait 面。
+3. 探针断言写错一次：回显服务把 `body` 已解析成对象返回，我按字符串断言，误报 `FAIL`。改断言不改实现。
+4. 报告里“实例还在 21878 跑”的那台不是我起的（属于 `/home/wangyuhu/rustworkflow`），本轮用独立实例 26868 复验，收尾只关自己的。

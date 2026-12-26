@@ -42,7 +42,13 @@ impl Parameters {
         let mut expression_count = 0;
 
         for value in values {
-            if let Some(text) = value.as_str().filter(|s| s.contains("{{")) {
+            // n8n 里一个值只要以 `=` 开头就是表达式，`{{ }}` 是可选的：
+            // `=$json.name` 与 `={{ $json.name }}` 等价。只认 `{{ }}` 会把
+            // 纯前缀写法当字面量原样输出，属于静默数据错误。
+            if let Some(text) = value
+                .as_str()
+                .filter(|s| s.contains("{{") || s.trim().starts_with('='))
+            {
                 let trimmed = text.trim();
                 let has_equals = trimmed.starts_with('=');
                 let expression_text = trimmed.trim_start_matches('=').trim();
@@ -245,6 +251,17 @@ fn parse_parameter_text(
     if count == 0 {
         if text.contains("{{") || text.contains("}}") {
             return Err("use one expression per query parameter".into());
+        }
+
+        // 以 `=` 开头、没有 `{{ }}`：整段就是一个表达式（n8n 的纯前缀写法）。
+        if has_equals {
+            count_expression(expression_count)?;
+            check_expression_depth(text)?;
+            let parsed = Expr::parse(text).map_err(|e| {
+                format!("'=' 前缀按表达式解析，但这不像是表达式：{e}（要字面量 '=' 请写成 ={{{{ '=...' }}}}）")
+            })?;
+            params.push(Parameter::Expression(parsed));
+            return Ok(());
         }
 
         params.push(Parameter::Literal(Value::String(text.to_owned())));
@@ -528,6 +545,29 @@ mod tests {
 
         assert_eq!(parameters.len(), 1);
         assert!(matches!(parameters.0[0], Parameter::Expression(_)));
+    }
+
+    #[test]
+    fn plain_equals_prefix_without_braces_is_an_expression() {
+        for text in ["=$json.name", "=$json.price * $json.qty", "= $json.name"] {
+            let parameters = Parameters::fields(&[json!(text)]).unwrap();
+            assert_eq!(parameters.len(), 1, "{text}");
+            assert!(
+                matches!(parameters.0[0], Parameter::Expression(_)),
+                "{text} 应按表达式解析"
+            );
+        }
+
+        // 前面没有 `=` 的纯文本仍是字面量
+        let literal = Parameters::fields(&[json!("plain text")]).unwrap();
+        assert!(matches!(literal.0[0], Parameter::Literal(_)));
+
+        // `=` 后面不是表达式就报错，而不是把 `=` 悄悄删掉当文本
+        let bad = match Parameters::fields(&[json!("=hello")]) {
+            Ok(_) => panic!("=hello 不该被当成字面量"),
+            Err(e) => e,
+        };
+        assert!(bad.contains("表达式"), "{bad}");
     }
 
     #[test]

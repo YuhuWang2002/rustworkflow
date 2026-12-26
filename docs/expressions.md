@@ -1,6 +1,6 @@
 # 表达式语言
 
-节点参数里以 `=` 开头的字符串是表达式。RustFlow 0.6 的表达式是**自研的受限文法**，由 `src/engine/params/expr.rs` 解析成语法树后在 worker 内求值：不发请求、不起脚本进程、不做字符串拼接 SQL。它不是 JavaScript 解释器，也不是 `eval`。
+节点参数里以 `=` 开头的字符串是表达式（`{{ }}` 可省略：`=$json.name` 与 `={{ $json.name }}` 等价）。RustFlow 0.6 的表达式是**自研的受限文法**，由 `src/engine/params/expr.rs` 解析成语法树后在 worker 内求值：不发请求、不起脚本进程、不做字符串拼接 SQL。它不是 JavaScript 解释器，也不是 `eval`。
 
 从头到尾只有三件事：解析、取值、绑定成 `$n` 参数。SQL 里的 `{{ }}` 永远不会被拼进语句文本。
 
@@ -185,6 +185,24 @@ RUSTFLOW_EXPR_ENV_ALLOW="REGION,SHOP_*,CURRENCY"
 ```
 
 整个模板是**一个**参数。单引号、`=` 出现在中间都不会被当成新表达式（`mixed_equals_template_is_one_parameter`）。没有 `=` 前缀却在文本里夹 `{{ }}` 会被拒绝（`bare_mixed_template_suffix_is_rejected`），这与 n8n 要求 `=` 前缀一致。
+
+## 纯 `=` 前缀（0.7.1 起的语义）
+
+`{{ }}` 只是“把表达式嵌进文本”的标记，**不是**表达式本身的必要条件。`=` 后面没有 `{{ }}` 时，整段按表达式解析，和 n8n 一致：
+
+```
+=$json.name                 ≡ ={{ $json.name }}          → "alice"
+=$json.price * $json.qty    ≡ ={{ $json.price * $json.qty }} → 15（数字，不是 "15"）
+=$node["Start"].json.name   ≡ ={{ $node["Start"].json.name }}
+=$json.name.toUpperCase()   ≡ ={{ $json.name.toUpperCase() }}
+```
+
+三条边界：
+
+- **`=` 后面必须是合法表达式。** `=hello` 会被拒（保存工作流时 400，报错里写明“`=` 前缀按表达式解析”）。0.7.0 及更早把这类串当字面量、悄悄把 `=` 吃掉，属于静默数据错误，已修。
+- **要输出以 `=` 开头的文本**，写成表达式返回字符串：`={{ "=raw" }}`。`a=b`（`=` 不在开头）不受影响，仍是字面量。
+- **JSON 数组里的元素不跟着放宽**：`{"ids": ["=a"]}` 里的 `["=a"]` 还是字面量，只有“整个字段值以 `=` 开头”才进表达式路径（`plain_equals_prefix_without_braces_is_an_expression`、`plain_equals_prefix_evaluates_like_the_braced_form`）。
+
 
 ## 限制
 

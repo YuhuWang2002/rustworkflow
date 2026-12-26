@@ -512,6 +512,38 @@ async fn sub_workflow_input_mapping_is_evaluated_per_item() {
 }
 
 #[tokio::test]
+async fn sub_workflow_mapping_accepts_the_plain_prefix_form() {
+    // n8n 的 `=$json.price`（不带 `{{ }}`）在子流程入参映射里也要生效
+    let flow = parent_of(
+        child_flow(
+            json!({"inputSource":"workflowInputs","workflowInputs":{"values":[
+                {"name":"amount","type":"number"}
+            ]}}),
+            "amount",
+            "number",
+        ),
+        json!({"mode":"once","workflowInputs":{"mappingMode":"defineBelow",
+            "value":{"amount":"=$json.price"}}}),
+    );
+    let result = run(
+        &flow,
+        "Start",
+        &[json!({"price":10}), json!({"price":20})],
+        &HashMap::new(),
+        "63",
+    )
+    .await;
+    assert!(result.get("error").is_none(), "{result}");
+    let out = result["runData"]["Sub"][0]["data"]["main"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["json"]["amount"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(out, vec![json!(10), json!(20)]);
+}
+
+#[tokio::test]
 async fn sub_workflow_each_mode_calls_the_child_once_per_item() {
     let flow = parent_of(
         child_flow(json!({"inputSource":"passthrough"}), "id", "string"),
@@ -913,6 +945,36 @@ async fn jmespath_if_and_spread_extend_the_language() {
         bind("={{ $if($json.rows.length > 9, $json.absent.x, 'no') }}").unwrap(),
         [[json!("no")]]
     );
+}
+
+#[tokio::test]
+async fn plain_equals_prefix_evaluates_like_the_braced_form() {
+    let input = json!({"name": "alice", "price": 3, "qty": 5, "rows": [{"sku": "a"}]});
+    let flow = json!({"nodes": [], "connections": {}});
+    let broker = crate::tasks::Broker::for_tests();
+
+    // n8n 的纯前缀写法与花括号写法必须得到同一个结果
+    for (plain, braced) in [
+        ("=$json.name", "={{ $json.name }}"),
+        ("=$json.price * $json.qty", "={{ $json.price * $json.qty }}"),
+        ("=$json.rows[0].sku", "={{ $json.rows[0].sku }}"),
+        (
+            "=$if($json.price > 1, $json.name, 'none')",
+            "={{ $if($json.price > 1, $json.name, 'none') }}",
+        ),
+    ] {
+        let plain_out = bind_field_expr(&flow, &broker, &input, plain).unwrap();
+        let braced_out = bind_field_expr(&flow, &broker, &input, braced).unwrap();
+        assert_eq!(plain_out, braced_out, "{plain} 应与 {braced} 等价");
+    }
+
+    // 类型要保留：算术结果是数字而不是字符串
+    let out = bind_field_expr(&flow, &broker, &input, "=$json.price * $json.qty").unwrap();
+    assert_eq!(out[0][0], json!(15));
+
+    // `=` 后面不是表达式：保存期就报错，而不是把 `=` 吞掉当文本输出
+    let bad = bind_field_expr(&flow, &broker, &input, "=hello").unwrap_err();
+    assert!(bad.contains("表达式"), "{bad}");
 }
 
 #[tokio::test]

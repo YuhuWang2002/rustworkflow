@@ -8,7 +8,7 @@
 
 | | |
 |---|---|
-| 版本 | **0.7.0** |
+| 版本 | **0.7.1** |
 | 运行时 | Rust（`rust-toolchain.toml` 固定）+ tokio 多线程 |
 | 存储 | PostgreSQL 16（元数据）、Redis 7（Streams 队列） |
 | 对外接口 | 25 条 REST 路径 / 32 个操作，OpenAPI 3.0 契约 |
@@ -32,7 +32,7 @@
 | **n8n 公共 API 兼容** | 工作流、凭据、执行记录都按 n8n 的请求/响应形状收发；`X-N8N-API-KEY` 鉴权；导出的工作流 JSON 可直接 POST 上来跑 |
 | **12 种节点** | `manualTrigger`、`webhook`、`scheduleTrigger`、`postgres`、`mySql`、`httpRequest`、`set`、`if`、`code`、`noOp`、`executeWorkflow`、`executeWorkflowTrigger` |
 | **参数化 SQL** | `$1/$2` 占位符 + `options.queryReplacement` 绑定；支持批量、事务批处理；只接受静态 SQL 正文 |
-| **表达式引擎** | 自研文法：算术、比较、三元、`??`、可选链 `?.`、下标、展开 `[...a, x]` / `{...a, k}`、箭头函数与集合方法（含 `slice` `concat` `sort` `reverse` `flat`）、`$if()`（惰性）、`$jmespath()`（JMESPath 子集，18 个函数）、`$now`（含 `setZone` / `zone` / `toFormat(pattern, zone)`）/ `$today` / `$items()` / `$env`、方法白名单、跨节点 `$node["X"]`、模板插值；缺失字段直接报错（带路径），不再静默写 NULL。不是 JS 运行时，语法的边界写在[表达式语言](docs/expressions.md)里，前端准入即校验（400 带精确原因），不等到运行时才炸 |
+| **表达式引擎** | 自研文法：算术、比较、三元、`??`、可选链 `?.`、下标、展开 `[...a, x]` / `{...a, k}`、箭头函数与集合方法（含 `slice` `concat` `sort` `reverse` `flat`）、`$if()`（惰性）、`$jmespath()`（JMESPath 子集，18 个函数）、`$now`（含 `setZone` / `zone` / `toFormat(pattern, zone)`）/ `$today` / `$items()` / `$env`、方法白名单、跨节点 `$node["X"]`、模板插值；`=` 前缀是表达式、`{{ }}` 可省略（`=$json.name` 与 `={{ $json.name }}` 等价，n8n 同语义）；缺失字段直接报错（带路径），不再静默写 NULL。不是 JS 运行时，语法的边界写在[表达式语言](docs/expressions.md)里，前端准入即校验（400 带精确原因），不等到运行时才炸 |
 | **节点级错误策略** | `onError`（停止 / 继续常规输出 / 继续错误输出）、`continueOnFail`、`retryOnFail` + `maxTries` + `waitBetweenTries`，端口语义与 n8n 一致 |
 | **子工作流** | `executeWorkflow` 支持按 ID 或内嵌参数调用，`executeWorkflowTrigger` 接收父流程输入，递归上限 5 层 |
 | **数据溯源** | 引擎按 n8n 的 `pairedItem` 语义在节点间对齐数据，多分支、多输入、一对多展开时不会串行；歧义时明确报错而不是猜 |

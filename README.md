@@ -212,10 +212,14 @@ ui/                      # 前端：HTML + 原生 JS，零构建，编译期嵌�
 | [集群与运维](docs/operations.md) | 部署拓扑、扩容、故障恢复、密钥治理 |
 | [评审和验证](docs/verification.md) | 三轮同机测量、缺陷台账、测试与故障演练记录 |
 | [OpenAPI 契约](docs/openapi.yaml) | 可直接导入 Postman / Apifox |
+| [节点规划](NODE-ROADMAP.md) | 按 n8n 模板普查得出的节点补齐优先级 |
+| [改进记录](IMPROVEMENTS.md) | 0.4 那轮的改造过程与实测（历史归档） |
 
 可直接导入的示例工作流：[manual.json](examples/manual.json)、[read-calc-write.json](examples/read-calc-write.json)（读库 → 计算 → 写库闭环）、[branch-code.json](examples/branch-code.json)（Code + IF 分流）、[subworkflow-inline.json](examples/subworkflow-inline.json)（自包含子流程）。
 
 ## 路线图
+
+节点不是越多越好：对 n8n.io 全部 10,957 个公开模板的普查显示，1,064 种节点类型里前 10 种占了 49.5% 的节点实例、前 20 种占 65.2%，其余 1,044 种共享 34.8%。补齐顺序按这个分布排，不按节点编号排，详见[节点规划](NODE-ROADMAP.md)。
 
 - 子流程按执行 ID 持久化父子关系，固定版本，支持异步与取消传播。
 - 补齐 `Merge`、`Loop`、`Switch`、`Wait` 等控制流节点，向 n8n 节点库的常用子集靠拢。

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: RustFlow 工作流 API
-  version: 0.6.0
+  version: 0.7.0
   description: |
     RustFlow 实现的 n8n 公共 API 子集，另含手动运行与集群状态接口。
     为每个请求提供 X-N8N-API-KEY，或在 Authorization 中使用 Bearer 令牌。

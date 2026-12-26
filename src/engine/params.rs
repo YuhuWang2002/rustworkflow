@@ -1,6 +1,7 @@
 //! A small, parsed expression language for bind values. No SQL interpolation or JS runtime.
 
 mod expr;
+mod jmespath;
 
 use expr::Expr;
 use serde_json::Value;
@@ -178,6 +179,36 @@ impl Parameters {
         }
 
         Ok(batch)
+    }
+}
+
+/// A property that must resolve to exactly one `={{ }}` expression. Used by the
+/// HTTP node's pagination fields, which take one expression and never a template.
+pub(super) struct Single(Expr);
+
+impl Single {
+    pub(super) fn parse(value: &Value, field: &str) -> Result<Self, String> {
+        let text = value
+            .as_str()
+            .ok_or_else(|| format!("{field} must be an ={{{{ }}}} expression"))?;
+        let mut parameters = Parameters::fields(&[Value::String(text.to_owned())])?;
+        if parameters.len() != 1 {
+            return Err(format!("{field} must be a single expression"));
+        }
+        match parameters.0.pop() {
+            Some(Parameter::Expression(expression)) => Ok(Self(expression)),
+            _ => Err(format!("{field} must be an ={{{{ }}}} expression")),
+        }
+    }
+
+    pub(super) fn eval(
+        &self,
+        ctx: &Context<'_>,
+        input: &[&Value],
+        index: usize,
+        extras: &[(&'static str, Value)],
+    ) -> Result<Value, String> {
+        self.0.eval_with(ctx, input, index, extras)
     }
 }
 

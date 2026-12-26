@@ -51,10 +51,61 @@ fn description(v: &Value) -> Result<Option<&str>, ApiError> {
     }
 }
 
+/// HTTP credentials are plain name/value pairs; keep the shapes n8n expects so
+/// exported credentials import unchanged.
+fn http_credential(kind: &str, data: &Value) -> Result<(), String> {
+    let text = |key: &str, max: usize| -> Result<String, String> {
+        data[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| s.chars().count() <= max)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                format!(
+                    "{} must be a non-empty string of up to {max} characters",
+                    key
+                )
+            })
+    };
+    match kind {
+        "httpBasicAuth" => {
+            text("user", 256)?;
+            match &data["password"] {
+                Value::String(s) if s.chars().count() <= 512 => Ok(()),
+                Value::Null => Ok(()),
+                _ => Err("password must be a string of up to 512 characters".into()),
+            }
+        }
+        "httpHeaderAuth" => {
+            let name = text("name", 128)?;
+            if name
+                .chars()
+                .any(|c| !c.is_ascii() || c.is_control() || c == ':')
+            {
+                return Err("header name must be ASCII without ':' or control characters".into());
+            }
+            match &data["value"] {
+                Value::String(s) if s.chars().count() <= 4096 => Ok(()),
+                _ => Err("value must be a string of up to 4096 characters".into()),
+            }
+        }
+        "httpQueryAuth" => {
+            text("name", 128)?;
+            match &data["value"] {
+                Value::String(s) if s.chars().count() <= 4096 => Ok(()),
+                _ => Err("value must be a string of up to 4096 characters".into()),
+            }
+        }
+        _ => Err("unsupported credential type".into()),
+    }
+}
+
 fn validate(kind: &str, data: &Value) -> Result<(), ApiError> {
     match kind {
         "mySql" => crate::mysql::config(data).map(|_| ()),
         "postgres" => sqlnode::validate_credential(data),
+        "httpBasicAuth" | "httpHeaderAuth" | "httpQueryAuth" => http_credential(kind, data),
         _ => Err("unsupported credential type".into()),
     }
     .map_err(ApiError::bad)
@@ -157,16 +208,24 @@ pub(super) async fn test(State(a): State<App>, Path(id): Path<String>) -> Reply 
             .await?
             .ok_or_else(ApiError::missing)?;
     let data = a.db.open(&id, r.get(0))?;
-    Ok(Json(
-        match if r.get::<_, &str>(1) == "mySql" {
-            crate::mysql::execute(&data, "SELECT 1", &[vec![]], true, false).await
-        } else {
-            sqlnode::execute(&data, "SELECT 1", &[vec![]], true, false).await
-        } {
+    let kind = r.get::<_, &str>(1);
+    Ok(Json(match kind {
+        "mySql" => match crate::mysql::execute(&data, "SELECT 1", &[vec![]], true, false).await {
             Ok(_) => json!({"status":"OK","message":"Connection successful"}),
             Err(m) => json!({"status":"Error","message":m}),
         },
-    ))
+        "postgres" => match sqlnode::execute(&data, "SELECT 1", &[vec![]], true, false).await {
+            Ok(_) => json!({"status":"OK","message":"Connection successful"}),
+            Err(m) => json!({"status":"Error","message":m}),
+        },
+        // HTTP credentials only prove themselves on a real request: their
+        // header or query pair is attached to whatever URL the node targets, so
+        // there is nothing to dial here. Say so instead of faking an OK.
+        _ => json!({
+            "status":"Skipped",
+            "message":"HTTP 凭据不单独握手，请在节点的“发送请求”里验证（命中 2xx 即视为有效）。"
+        }),
+    }))
 }
 
 pub(super) async fn schema(Path(kind): Path<String>) -> Reply {
@@ -175,6 +234,20 @@ pub(super) async fn schema(Path(kind): Path<String>) -> Reply {
             json!({"type":"object","required":["host","database","user"],"properties":{
                 "host":{"type":"string"},"database":{"type":"string"},"user":{"type":"string"},"password":{"type":"string","writeOnly":true},
                 "port":{"type":"number","default":3306},"ssl":{"type":"boolean","default":false}
+            }}),
+        ));
+    }
+    if kind == "httpBasicAuth" {
+        return Ok(Json(
+            json!({"type":"object","required":["user"],"properties":{
+                "user":{"type":"string"},"password":{"type":"string","writeOnly":true}
+            }}),
+        ));
+    }
+    if kind == "httpHeaderAuth" || kind == "httpQueryAuth" {
+        return Ok(Json(
+            json!({"type":"object","required":["name","value"],"properties":{
+                "name":{"type":"string"},"value":{"type":"string","writeOnly":true}
             }}),
         ));
     }

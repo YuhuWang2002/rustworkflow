@@ -194,7 +194,8 @@ async function loadCredentials() {
   credentials = all;
 }
 function showCredential({type:chosen}={}) {
-  const type = page==='editor' ? nodes[kind(wf.nodes[selected])].credential : chosen || 'postgres';
+  const type = page==='editor' ? credentialKind(wf.nodes[selected], nodes[kind(wf.nodes[selected])]) : chosen || 'postgres';
+  if (type === 'httpBasicAuth' || type === 'httpHeaderAuth' || type === 'httpQueryAuth') return httpCredentialDialog(type);
   const mysql = type === 'mySql';
   dialog(mysql?'新建 MySQL 凭据':'新建 PostgreSQL 凭据', `
     <label>名称<input name="name" required autofocus placeholder="业务数据库"></label>
@@ -222,6 +223,30 @@ function showCredential({type:chosen}={}) {
     data.port = Number(data.port);
     if(mysql) data.ssl=data.ssl==='require';
     for (const field of ['caCertificate','clientCertificate','clientPrivateKey']) if (!data[field]) delete data[field];
+    const credential = await api('/credentials','POST',{name:name.trim(),type,data});
+    if (page === 'editor') {
+      credentials.push({id:credential.id, name:credential.name, type});
+      setCredential(credential.id);
+      inspector();
+    } else await loadPage();
+    toast('凭据已保存');
+  });
+}
+function httpCredentialDialog(type) {
+  const basic = type === 'httpBasicAuth';
+  const header = type === 'httpHeaderAuth';
+  dialog(basic?'新建 Basic 认证凭据':(header?'新建请求头凭据':'新建查询参数凭据'), `
+    <label>名称<input name="name" required autofocus placeholder="${basic?'内部 API':(header?'X-Api-Key 凭据':'api_key 凭据')}"></label>
+    ${basic?`<div class="row">
+      <label>用户名<input name="user" required autocomplete="off"></label>
+      <label>密码<input name="password" type="password" autocomplete="new-password"></label>
+    </div>`:`<div class="row">
+      <label>${header?'请求头名称':'参数名称'}<input name="name-value" required placeholder="${header?'X-Api-Key':'api_key'}"></label>
+      <label>值<input name="value" type="password" required autocomplete="new-password"></label>
+    </div>`}
+    <small>${basic?'以 Authorization: Basic 头发送；密码只在执行节点时解密。':(header?'以自定义请求头发送，值不会出现在执行记录里。':'以查询参数发送，值不会出现在执行记录里。')}</small>`,
+  '保存凭据', async ({name, 'name-value':pairName, ...data}) => {
+    if (!basic) { data.name = pairName; }
     const credential = await api('/credentials','POST',{name:name.trim(),type,data});
     if (page === 'editor') {
       credentials.push({id:credential.id, name:credential.name, type});
@@ -527,14 +552,20 @@ function renameNode(name) {
   renderGraph();
 }
 
+// A node type may accept several credential kinds (HTTP auth); the one in use
+// follows the node's own selector, so keep the resolution in one place.
+const credentialKind = (node, spec) => spec.credentials?.length ? (node.parameters?.genericAuthType || spec.credentials[0]) : spec.credential;
+const credentialLabel = {httpBasicAuth:'Basic 认证',httpHeaderAuth:'请求头认证',httpQueryAuth:'查询参数认证'};
 function credentialPanel(node, spec) {
-  const credential = node.credentials?.[spec.credential];
+  const type = credentialKind(node, spec);
+  const credential = node.credentials?.[type];
   const ref = typeof credential === 'string' ? {name:credential} : credential;
-  const choices=credentials.filter(c=>c.type===spec.credential);
-  const items = [['','选择 '+spec.caption+' 凭据'], ...choices.map(c=>[c.id,c.name])];
+  const choices=credentials.filter(c=>c.type===type);
+  const name = credentialLabel[type] || spec.caption;
+  const items = [['','选择 '+name+' 凭据'], ...choices.map(c=>[c.id,c.name])];
   const selectedId = ref?.id || choices.find(c=>c.name===ref?.name)?.id || '';
   if (ref && !items.slice(1).some(([id])=> id === selectedId)) items.push([selectedId || '__imported', (ref.name || ref.id)+' · 待确认']);
-  return `<div><label for="pg-credential">数据库凭据</label>
+  return `<div><label for="pg-credential">${esc(name)}凭据</label>
     <div class="row input-help">
       <select id="pg-credential" data-field="credential">${options(items, ref && !selectedId ? '__imported' : selectedId)}</select>
       ${tool('credential','新建凭据','add')}
@@ -684,7 +715,7 @@ function inspector() {
     <div class="body stack">
       <div class="row">${logo(type)}<div><h2>${esc(nodes[type].caption)}</h2><small>${esc(nodes[type].desc)}</small></div></div>
       <label>节点名称<input data-field="name" value="${esc(n.name)}" maxlength="128"></label>
-      ${nodes[type].credential ? credentialPanel(n,nodes[type]) : ''}
+      ${credentialKind(n,nodes[type]) ? credentialPanel(n,nodes[type]) : ''}
       ${nodes[type].properties.map(field=>property(field,p)).join('')}
       <details><summary>运行设置</summary><div class="stack">
         ${toggle('disabled','禁用节点')}
@@ -980,10 +1011,10 @@ async function previewImport(parsed){
 let saving = false;
 async function save() {
   if (saving) throw new Error('正在保存，请稍候。');
-  const missing = wf.nodes.find(n=>!n.disabled && nodes[kind(n)].credential && !n.credentials?.[nodes[kind(n)].credential]);
+  const missing = wf.nodes.find(n=>!n.disabled && credentialKind(n,nodes[kind(n)]) && !n.credentials?.[credentialKind(n,nodes[kind(n)])]);
   if (missing) {
     select(wf.nodes.indexOf(missing));
-    throw new Error('请先为「'+missing.name+'」选择或新建数据库凭据。');
+    throw new Error('请先为「'+missing.name+'」选择或新建凭据。');
   }
   if (!wf.nodes.length) throw new Error('请先添加一个节点。');
   const current = wf;

@@ -19,7 +19,15 @@
 
 字面量：`12`、`1.5`、`"text"`、`'text'`（含 `\n`、`\uXXXX` 转义）、`true`、`false`、`null`、`[a, b]`、`{"key": value}`。
 
-对象字面量的**键必须是带引号的字符串**，`{key: 1}` 不合法。
+对象字面量的键可以是带引号的字符串，也可以是裸标识符（`{id: $json.id}` 等价于 `{"id": $json.id}`）；需要非标识符字符（空格、`-`、中文）时才必须加引号。
+
+数组与对象都支持展开（0.7 起）：
+
+```
+={{ [...$json.tags, "extra"] }}          // 数组展开
+={{ {...$json.bag, "b": 9} }}            // 对象展开，后者覆盖前者
+={{ {id: $json.id, ...$json.bag} }}       // 裸键 + 展开混用
+```
 
 运算符优先级从低到高：
 
@@ -56,6 +64,28 @@ SQL 参数模式还支持数组与列表写法（单值属性不支持）：
 =[{{ $json.id }}, 42]
 ={{ $json.id }}, {{ $json.status }}
 ```
+
+注意 `=[...]` 在 **SQL 参数属性**里是"列表展开"语法，会变成多个 `$n`。因此数组字面量请放在字段模式（`jsonBody`、Set 值、HTTP 参数值）里；在 `queryReplacement` 里写 `=[1,2]` 得到的是两个参数，不是数组（`=[{{ [...$json.tags,'z'] }}]` 同理）。
+
+## `$if` 与 `$jmespath`（0.7）
+
+```
+={{ $if($json.status === "ok", $json.body, null) }}   // 惰性三元，只有被选中的分支求值
+={{ $jmespath($json.rows, '[?qty > `1`].sku | [0]') }}
+```
+
+`$jmespath(data, query)` 是 JMESPath 子集，实现在 `src/engine/params/jmespath.rs`，不依赖外部运行时：
+
+| 类别 | 支持 |
+| --- | --- |
+| 取值 | 标识符、`"quoted keys"`、`.链`、`@` |
+| 下标与切片 | `[0]`、`[-1]`、`[1:3]`、`[::-1]` |
+| 投影 | `[*].field`、`.*`、`[]`（flatten）、`[?cond]` 过滤 |
+| 组合 | `\|` pipe、`&&` `\|\|` `!`、比较、括号 |
+| 字面量 | `` `json` `` 反引号、`'raw string'` 单引号 |
+| 函数 | `length` `keys` `values` `type` `sort` `reverse` `max` `min` `sum` `avg` `contains` `starts_with` `ends_with` `to_string` `to_number` `join` `merge` `not_null` |
+
+不支持：`&expr` 表达式引用（因此 `sort_by` / `max_by` / `min_by` 不可用）、多选哈希 `{a: x, b: y}`、多选列表 `[a, b]` 作为投影结果。上限：query 1024 字符、语法步数 64、嵌套深度 32、函数实参 8 个。语法错在执行期报 `$jmespath: ...`，和 n8n 的报错位置一致（表达式整体在保存时只校验外形）。
 
 ## 未定义值（0.6 的语义）
 
@@ -96,6 +126,7 @@ $json.rows[9] 不存在（可用 ?? 提供默认值）
 | `$now` | 当前 UTC 时间，见下方日期方法 |
 | `$today` | 当前日期，`yyyy-MM-dd` 字符串 |
 | `$env.NAME` | 环境变量，**默认全部拒绝**，需白名单 |
+| `$response` | **只在 HTTP 节点的分页表达式里**存在：`{body, headers, statusCode}`。写在别处会在执行期报错 |
 | `Number(x)` / `String(x)` | 显式转换 |
 
 ### `$now` 与日期
@@ -108,7 +139,11 @@ $json.rows[9] 不存在（可用 ?? 提供默认值）
 | `$now.toUnix()` / `$now.toMillis()` | 秒 / 毫秒时间戳 |
 | `$now.toFormat("yyyy-MM-dd HH:mm")` | 按 token 格式化：`yyyy` `SSS` `MM` `dd` `HH` `mm` `ss` |
 | `$now.plus(7, "days")` / `$now.minus(1, "month")` | 平移，单位 `second/minute/hour/day/week/month/year`（可带复数 `s`），月份走自然月加减 |
-| `$now.year` `month` `day` `hour` `minute` `second` `timestamp` `iso` | 只读属性 |
+| `$now.setZone("Asia/Shanghai")` / `$now.inZone(...)` | 换时区，返回带时区的日期；非法时区报 `unknown time zone` |
+| `$now.toFormat("HH:mm", "Asia/Shanghai")` | 第二个参数临时指定时区，不改动 `$now` 本身 |
+| `$now.zone` | 当前时区名，未设置时为 `UTC` |
+| `$now.toISOString()` / `.toISODate()` 等 | 换区后输出带偏移（`+08:00`），不再是硬编码 `Z` |
+| `$now.year` `month` `day` `hour` `minute` `second` `timestamp` `iso` | 只读属性，都按该日期自己的时区取值 |
 
 ### `$env` 白名单
 
@@ -127,9 +162,9 @@ RUSTFLOW_EXPR_ENV_ALLOW="REGION,SHOP_*,CURRENCY"
 | 类别 | 成员 |
 | --- | --- |
 | 字符串 | `toLowerCase` `toUpperCase` `trim` `trimStart` `trimEnd` `includes` `startsWith` `endsWith` `indexOf` `slice` `substring` `split` `replace` `replaceAll` `concat` `charAt` `padStart` `padEnd` `toString` `join` |
-| 数组 | `map` `filter` `find` `some` `every` `reduce` `join`（前六个收箭头函数） |
+| 数组 | `map` `filter` `find` `some` `every` `reduce` `join`（前六个收箭头函数）；`slice` `concat` `reverse` `sort` `flat`（0.7 补齐） |
 | 批次 | `first()` `last()` `all()` `item`（`first`/`last`/`all` 可带下标参数） |
-| 日期 | `toISOString` `toUnix` `toMillis` `toFormat` `plus` `minus` |
+| 日期 | `toISOString` `toUnix` `toMillis` `toFormat` `plus` `minus` `setZone` `inZone` |
 | 长度 | `.length`（字符串、数组、`$items()`；对象没有 `.length`） |
 
 参数个数按上表校验，超了报 `wrong number of arguments`。集合方法每次调用最多迭代 10000 项、结果最大 8 MiB，超了直接报错而不是把 worker 拖死。
@@ -164,6 +199,7 @@ RUSTFLOW_EXPR_ENV_ALLOW="REGION,SHOP_*,CURRENCY"
 | 单次集合方法迭代 | 10000 项 | 执行失败 |
 | 单次绑定 | 256 个参数、1024 个表达式、100000 个值、8 MiB | 准入或执行失败 |
 | 单条求值结果 | 序列化后 8 MiB | 执行失败 |
+| `$jmespath` query | 1024 字符、64 步、32 层、8 个实参 | 执行失败 |
 
 所有语法错误在**保存工作流时**报 400，不会留到执行期才炸。运行期才会出现的是值相关错误：未定义路径、除零、下标非整数、`$env` 未放行。
 
@@ -171,17 +207,17 @@ RUSTFLOW_EXPR_ENV_ALLOW="REGION,SHOP_*,CURRENCY"
 
 表达式是子集，不是兼容层。已知差异：
 
-| 项 | n8n | RustFlow 0.6 |
+| 项 | n8n | RustFlow 0.7 |
 | --- | --- | --- |
 | 引擎 | 真 JS（沙箱 + `tournament` 改写） | 自研文法 + 白名单 |
-| 日期时间 | `$now`、`$today`、`$now.minus(7,'days')` | 支持同一组写法（UTC，格式化 token 是子集） |
-| 环境变量 | `$env`、`$vars` | 支持 `$env`，但默认全拒、要白名单，敏感名准入即拒 |
-| 集合函数 | `$items("Node")`、`$jmespath()`、`$if()` | 支持 `$items()` / `$items("Node", out, run)`；无 JMESPath |
-| 数组方法 | `.map()`、`.filter()`、箭头函数 | 支持，但只有白名单里的六个，且不支持任意函数体 |
+| 日期时间 | `$now`、`$today`、`$now.minus(7,'days')`、`setZone` | 支持同一组写法，含 `setZone` / `inZone` / `toFormat` 第二参 |
+| 环境变量 | `$env`、`$vars` | 支持 `$env`，但默认全拒、要白名单，敏感名准入即拒；无 `$vars` |
+| 集合函数 | `$items("Node")`、`$jmespath()`、`$if()` | 支持 `$items()` / `$jmespath()`（子集，无 `&expr`）/ `$if()`（惰性） |
+| 数组方法 | 任意 JS 数组方法 | 白名单：`map/filter/find/some/every/reduce/join/slice/concat/reverse/sort/flat` |
 | 缺失字段 | 得到 `undefined`，多数节点报错 | **报错**（带路径），`??` / `?.` 可兜底 |
 | HTTP URL | 支持 `{{ }}` 插值 | 支持单表达式或模板，每个 item 各自校验来源 |
 | `+`、`/` 边界 | 除 0 得 `Infinity` | 除 0 报错 |
-| 变量赋值 | Code 节点里任意 JS | 不支持，表达式无副作用 |
+| 变量赋值 | Code 节点里任意 JS，另有 `$vars` 全局 | 不支持，表达式无副作用 |
 
 缺失字段报错这一条是 0.6 的核心取舍：宁可让一次执行红掉，也不要往库里写一行 NULL。对"确实可能没有"的字段写 `?? 默认值`，对"必须有"的字段让它报错。
 

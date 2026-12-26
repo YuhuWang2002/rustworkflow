@@ -22,7 +22,12 @@ pub(super) struct NodeSpec {
     pub kind: &'static str,
     pub trigger: bool,
     pub outputs: &'static [&'static str],
+    /// The credential kind a node of this type always uses (databases).
     pub credential: Option<&'static str>,
+    /// Every credential kind this node type accepts, for the editor.
+    pub credentials: &'static [&'static str],
+    /// Picks the kind for a concrete node when a type accepts several (HTTP).
+    pub credential_of: fn(&Value) -> Option<&'static str>,
     pub build: for<'a> fn(&'a Value) -> Compiled<'a>,
     editor: Value,
 }
@@ -38,8 +43,24 @@ impl NodeSpec {
             trigger: false,
             outputs: &["main"],
             credential: None,
+            credentials: &[],
+            credential_of: |_| None,
             editor,
         }
+    }
+    /// The credential kind this specific node needs, if any.
+    pub fn credential_type(&self, node: &Value) -> Option<&'static str> {
+        (self.credential_of)(node).or(self.credential)
+    }
+    /// A node type that can use one of several credential kinds.
+    fn with_credentials(
+        mut self,
+        kinds: &'static [&'static str],
+        pick: fn(&Value) -> Option<&'static str>,
+    ) -> Self {
+        self.credentials = kinds;
+        self.credential_of = pick;
+        self
     }
     fn trigger(kind: &'static str, editor: Value) -> Self {
         Self {
@@ -56,6 +77,7 @@ impl NodeSpec {
         m["parameters"] = m["properties"].clone();
         m["trigger"] = json!(self.trigger);
         m["credential"] = json!(self.credential);
+        m["credentials"] = json!(self.credentials);
         m["outputs"] = json!(self.outputs);
         m
     }

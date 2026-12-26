@@ -1,7 +1,7 @@
 version: "3.8"
 x-service: &service
   build: .
-  image: localhost/rustflow:0.6.0
+  image: localhost/rustflow:0.7.0
   restart: unless-stopped
   read_only: true
   stop_grace_period: 5m10s
@@ -29,7 +29,7 @@ x-worker: &worker
   RUSTFLOW_LEASE_SECONDS: ${RUSTFLOW_LEASE_SECONDS:-30}
 
 x-runner: &runner
-  image: localhost/rustflow:0.6.0
+  image: localhost/rustflow:0.7.0
   restart: unless-stopped
   read_only: true
   cap_drop: ["ALL"]

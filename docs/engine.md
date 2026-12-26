@@ -110,6 +110,27 @@ SQL 正文使用 `$1`、`$2` 等占位符，值来自 `parameters.options.queryR
 - 一次执行接收 1 至 5000 个对象。节点输出累计上限为 100000 项及 16 MiB 序列化 JSON。每条 SQL 最多 256 个参数，单次节点调用所有绑定值合计上限为 100000 个及 8 MiB。SQL 连接、结果和超时另有[独立限制](sql.md)。工作流总量检查发生在节点返回后，触发限制时已提交的数据库事务仍然生效。
 
 
+## HTTP 节点（0.7）
+
+[`src/engine/nodes/http.rs`](../src/engine/nodes/http.rs) 以 n8n HTTP Request v4.2 的参数面为准，覆盖：
+
+| 面 | 支持 |
+| --- | --- |
+| 方法 | `GET` `POST` `PUT` `PATCH` `DELETE` |
+| URL | 静态，或 `={{ }}` / `=https://api/jobs/{{ $json.id }}` 模板；逐 item 校验 |
+| 查询参数 | `sendQuery` + `queryParameters.parameters[{name,value}]`，两半都收表达式 |
+| 请求头 | `sendHeaders` + `headerParameters.parameters[...]` |
+| 鉴权 | `authentication=genericCredentialType` + `genericAuthType`：`httpBasicAuth` / `httpHeaderAuth` / `httpQueryAuth` |
+| 请求体 | `contentType` = `json`（`jsonBody`）/ `raw`（`rawContentType` + `body`）/ `form-urlencoded`（`bodyParameters` 或 `specifyBody=keypair`） |
+| 选项 | `options.timeout`（1–60000 ms）、`options.response.response.neverError`、`responseFormat` = `autodetect` / `json` / `text` |
+| 分页 | `options.pagination.paginationMode=responseContainsNextURL`，`nextURL` 与 `completeExpression` 里可用 `$response` |
+
+不变的三条硬边界：**不跟随重定向**（`Policy::none()`）、**不走系统代理**（`no_proxy()`）、**每一跳 origin 必须在 `RUSTFLOW_HTTP_ORIGINS` 里**——分页的 `nextURL` 也一样，下一页换到没登记的来源会直接失败，而不是被浏览器式的跳转带过去。
+
+分页语义：每个输入项独立翻页，响应体按页成为输出项（一页一条，`pairedItem` 指回原输入项）；`$response` 形如 `{body, headers, statusCode}`；`nextURL` 返回空串即停，`paginationCompleteWhen=other` 时用 `completeExpression` 判定；单 item 最多 20 页，整体响应字节数仍受 4 MiB 预算约束。`paginationMode=updateAParameterInEachRequest` **未实现**，显式拒绝而不是悄悄退化成不分页。
+
+凭据本身多类型化：`NodeSpec` 声明 `credentials` 与 `credential_of`，节点按 `parameters.genericAuthType` 决定要哪种凭据，缺凭据在保存时就 400。`POST /credentials/test` 对三种 HTTP 凭据返回 `Skipped`——不做真实握手，不伪造"测试成功"。
+
 ## 新增节点
 
 普通数据节点在编译期注册。以已有的 [Set](../src/engine/nodes/fields.rs) 和 [If](../src/engine/nodes/condition.rs) 为例。

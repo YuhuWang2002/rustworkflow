@@ -692,6 +692,27 @@ fn bind_expr(
         .bind(&ctx, &[input], false)
 }
 
+/// Field mode bind: no `[...]` SQL-list expansion, so array literals survive.
+fn bind_field_expr(
+    flow: &Value,
+    foo: &crate::tasks::Broker,
+    input: &Value,
+    expr: &str,
+) -> Result<Vec<Vec<Value>>, String> {
+    let ctx = Context {
+        broker: foo,
+        workflow: flow,
+        credentials: &HashMap::new(),
+        execution_id: "91",
+        workflows: &crate::engine::NoWorkflows,
+        depth: 0,
+        lineage: None,
+    };
+    params::Parameters::fields(&[json!(expr)])
+        .map_err(|e| e.to_string())?
+        .bind(&ctx, &[input], false)
+}
+
 #[tokio::test]
 async fn missing_fields_fail_loudly_while_explicit_null_binds() {
     let flow = graph();
@@ -824,6 +845,238 @@ async fn undefined_is_falsy_but_binding_still_fails() {
     // `&&` 返回未定义本身，绑定点照旧报错，不会被悄悄写成 NULL
     let error = bind("={{ $json.absent && 'x' }}").unwrap_err();
     assert!(error.contains("$json.absent"), "{error}");
+}
+
+#[tokio::test]
+async fn jmespath_if_and_spread_extend_the_language() {
+    let flow = graph();
+    let broker = crate::tasks::Broker::for_tests();
+    let input = json!({
+        "id":"x",
+        "rows":[{"sku":"a","qty":2},{"sku":"b","qty":0}],
+        "tags":["x","y"],
+        "bag":{"a":1,"b":2}
+    });
+    let bind = |e: &str| bind_expr(&flow, &broker, &input, e);
+
+    // $jmespath: 投影 / 过滤 / 管道 / 函数
+    assert_eq!(
+        bind("={{ $jmespath($json.rows, '[?qty > `1`].sku | [0]') }}").unwrap(),
+        [[json!("a")]]
+    );
+    assert_eq!(
+        bind("={{ $jmespath($json.bag, 'keys(@) | length(@)') }}").unwrap(),
+        [[json!(2)]]
+    );
+    assert_eq!(
+        bind("={{ $jmespath($json, 'rows[*].sku') }}").unwrap(),
+        [[json!(["a", "b"])]]
+    );
+    let bad = bind("={{ $jmespath($json, 'rows[') }}").unwrap_err();
+    assert!(
+        bad.contains("jmespath") || bad.contains("JMESPath"),
+        "{bad}"
+    );
+
+    // $if
+    assert_eq!(
+        bind("={{ $if($json.id === 'x', 'hit', 'miss') }}").unwrap(),
+        [[json!("hit")]]
+    );
+    assert_eq!(
+        bind("={{ $if($json.rows.length > 9, 1, 0) }}").unwrap(),
+        [[json!(0)]]
+    );
+
+    // 展开：数组/对象（字段模式，避免 SQL 列表展开抢先解析 `[...]`）
+    assert_eq!(
+        bind_field_expr(&flow, &broker, &input, "={{ [...$json.tags, 'z'] }}").unwrap(),
+        [[json!(["x", "y", "z"])]]
+    );
+    assert_eq!(
+        bind("={{ {...$json.bag, \"b\": 9} }}").unwrap(),
+        [[json!({"a":1,"b":9})]]
+    );
+    assert_eq!(
+        bind("={{ {id: $json.id, ...$json.bag} }}").unwrap(),
+        [[json!({"id":"x","a":1,"b":2})]]
+    );
+    let wrong = bind_field_expr(&flow, &broker, &input, "={{ [...$json.bag] }}").unwrap_err();
+    assert!(wrong.contains("spread"), "{wrong}");
+
+    // `$if` 只求值被选中的分支：未选中的 `$json.absent.x` 不该让整条表达式失败
+    assert_eq!(
+        bind("={{ $if(true, 'ok', $json.absent.x) }}").unwrap(),
+        [[json!("ok")]]
+    );
+    assert_eq!(
+        bind("={{ $if($json.rows.length > 9, $json.absent.x, 'no') }}").unwrap(),
+        [[json!("no")]]
+    );
+}
+
+#[tokio::test]
+async fn array_methods_and_zoned_dates() {
+    let flow = graph();
+    let broker = crate::tasks::Broker::for_tests();
+    let input = json!({"nums":[3,1,2],"words":["b","a"],"nested":[[1],[2,[3]]]});
+    let bind = |e: &str| bind_expr(&flow, &broker, &input, e).unwrap()[0][0].clone();
+
+    assert_eq!(bind("={{ $json.nums.slice(1) }}"), json!([1, 2]));
+    assert_eq!(bind("={{ $json.nums.slice(-2) }}"), json!([1, 2]));
+    assert_eq!(bind("={{ $json.nums.slice(0, 2) }}"), json!([3, 1]));
+    assert_eq!(bind("={{ $json.nums.concat([9]).length }}"), json!(4));
+    assert_eq!(bind("={{ $json.nums.reverse() }}"), json!([2, 1, 3]));
+    assert_eq!(bind("={{ $json.nums.sort() }}"), json!([1, 2, 3]));
+    assert_eq!(bind("={{ $json.words.sort() }}"), json!(["a", "b"]));
+    assert_eq!(bind("={{ $json.nested.flat() }}"), json!([1, 2, [3]]));
+    assert_eq!(bind("={{ $json.nested.flat(2) }}"), json!([1, 2, 3]));
+
+    // 时区：zone 属性、setZone、toFormat 第二参
+    assert_eq!(bind("={{ $now.zone }}"), json!("UTC"));
+    let shanghai = bind("={{ $now.setZone('Asia/Shanghai') }}");
+    assert!(shanghai.as_str().unwrap().ends_with("+08:00"), "{shanghai}");
+    let local = bind("={{ $now.setZone('Asia/Shanghai').toFormat('yyyy-MM-dd HH:mm') }}");
+    assert_eq!(local.as_str().unwrap().len(), 16, "{local}");
+    let utc_hour = bind("={{ $now.hour }}").as_i64().unwrap();
+    let sh_hour = bind("={{ $now.setZone('Asia/Shanghai').hour }}")
+        .as_i64()
+        .unwrap();
+    assert_eq!((utc_hour + 8) % 24, sh_hour);
+    let via_arg = bind("={{ $now.toFormat('HH', 'Asia/Shanghai') }}");
+    assert_eq!(via_arg.as_str().unwrap().len(), 2);
+    let bad = bind_expr(&flow, &broker, &input, "={{ $now.setZone('Mars/Base') }}").unwrap_err();
+    assert!(bad.contains("time zone"), "{bad}");
+}
+
+fn http_flow(parameters: Value) -> Value {
+    json!({
+        "name":"hook",
+        "nodes":[{"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                 {"name":"Hook","type":"n8n-nodes-base.httpRequest","parameters":parameters}],
+        "connections":{"Start":{"main":[[{"node":"Hook","type":"main","index":0}]]}}
+    })
+}
+
+#[test]
+fn http_node_accepts_the_n8n_parameter_surface() {
+    let mut flow = http_flow(json!({
+        "method":"POST",
+        "url":"https://api.example.com/jobs",
+        "authentication":"genericCredentialType",
+        "genericAuthType":"httpBasicAuth",
+        "sendQuery":true,
+        "queryParameters":{"parameters":[{"name":"since","value":"={{ $json.since }}"}]},
+        "sendHeaders":true,
+        "headerParameters":{"parameters":[{"name":"X-Trace","value":"={{ $json.id }}"}]},
+        "sendBody":true,
+        "contentType":"json",
+        "jsonBody":"={{ $json }}",
+        "options":{"timeout":5000,"response":{"response":{"neverError":true,"responseFormat":"text"}}}
+    }));
+    flow["nodes"][1]["credentials"] = json!({"httpBasicAuth":{"id":"api"}});
+    validate(&flow).unwrap();
+    assert_eq!(credential_type(&flow["nodes"][1]), Some("httpBasicAuth"));
+
+    // header / query auth resolve to their own kinds
+    for (kind, id) in [("httpHeaderAuth", "h"), ("httpQueryAuth", "q")] {
+        let mut flow = http_flow(json!({
+            "method":"GET","url":"https://api.example.com/x",
+            "authentication":"genericCredentialType","genericAuthType":kind,"sendBody":false
+        }));
+        flow["nodes"][1]["credentials"] = json!({kind:{"id":id}});
+        validate(&flow).unwrap();
+        assert_eq!(credential_type(&flow["nodes"][1]), Some(kind));
+    }
+
+    // form and raw bodies
+    validate(&http_flow(json!({
+        "method":"POST","url":"https://api.example.com/f","sendBody":true,
+        "contentType":"form-urlencoded","specifyBody":"keypair",
+        "bodyParameters":{"parameters":[{"name":"a","value":"1"}]}
+    })))
+    .unwrap();
+    validate(&http_flow(json!({
+        "method":"POST","url":"https://api.example.com/r","sendBody":true,
+        "contentType":"raw","rawContentType":"text/plain","body":"={{ $json.text }}"
+    })))
+    .unwrap();
+    // placeholder rows with no name are ignored, not rejected
+    validate(&http_flow(json!({
+        "method":"GET","url":"https://api.example.com/p","sendHeaders":true,
+        "headerParameters":{"parameters":[{"name":"","value":""}]}
+    })))
+    .unwrap();
+
+    // pagination: responseContainsNextURL, both completion modes
+    validate(&http_flow(json!({
+        "method":"GET","url":"https://api.example.com/pages",
+        "options":{"pagination":{
+            "paginationMode":"responseContainsNextURL",
+            "nextURL":"={{ $response.body.next }}"
+        }}
+    })))
+    .unwrap();
+    validate(&http_flow(json!({
+        "method":"GET","url":"https://api.example.com/pages",
+        "options":{"pagination":{
+            "paginationMode":"responseContainsNextURL",
+            "nextURL":"={{ $response.body.next }}",
+            "paginationCompleteWhen":"other",
+            "completeExpression":"={{ $response.statusCode !== 200 }}"
+        }}
+    })))
+    .unwrap();
+}
+
+#[test]
+fn pagination_rejects_what_it_cannot_honour() {
+    for pagination in [
+        json!({"paginationMode":"updateAParameterInEachRequest","request":{"parameters":[]}}),
+        json!({"paginationMode":"responseContainsNextURL"}),
+        json!({"paginationMode":"responseContainsNextURL","nextURL":"https://api.example.com/2"}),
+        json!({"paginationMode":"responseContainsNextURL","nextURL":"={{ $response.body.next }}","paginationCompleteWhen":"other"}),
+        json!({"paginationMode":"responseContainsNextURL","nextURL":"={{ $response.body.next }}","maxPages":3}),
+    ] {
+        let flow = http_flow(json!({
+            "method":"GET","url":"https://api.example.com/pages","options":{"pagination":pagination}
+        }));
+        assert!(validate(&flow).is_err(), "{pagination}");
+    }
+
+    // `$response` parses anywhere but only resolves inside the pagination loop,
+    // so a stray reference fails loudly instead of silently reading null.
+    let flow = json!({
+        "name":"hook",
+        "nodes":[{"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                 {"name":"Set","type":"n8n-nodes-base.set","parameters":{"assignments":{"assignments":[
+                     {"id":"a","name":"x","value":"={{ $response.body }}"}]}}}],
+        "connections":{"Start":{"main":[[{"node":"Set","type":"main","index":0}]]}}
+    });
+    let broker = crate::tasks::Broker::for_tests();
+    let bad = bind_field_expr(&flow, &broker, &json!({}), "={{ $response.body }}").unwrap_err();
+    assert!(bad.contains("$response"), "{bad}");
+}
+
+#[test]
+fn http_node_rejects_unsupported_shapes() {
+    let cases = [
+        json!({"method":"GET","url":"https://api.example.com/x","options":{"redirect":1}}),
+        json!({"method":"GET","url":"https://api.example.com/x","authentication":"genericCredentialType","genericAuthType":"httpDigestAuth"}),
+        json!({"method":"POST","url":"https://api.example.com/x","sendBody":true,"contentType":"binary"}),
+        json!({"method":"POST","url":"https://api.example.com/x","sendBody":true,"contentType":"raw"}),
+        json!({"method":"POST","url":"https://api.example.com/x","sendBody":true,"contentType":"json"}),
+        json!({"method":"POST","url":"https://api.example.com/x","sendBody":true,"contentType":"form-urlencoded","bodyParameters":{"parameters":[]}}),
+        json!({"method":"GET","url":"https://api.example.com/x","sendHeaders":true,"headerParameters":[]}),
+    ];
+    for case in cases {
+        let flow = http_flow(case.clone());
+        assert!(validate(&flow).is_err(), "{case}");
+    }
+    // credentials attached while authentication is none must not be ignored
+    let mut flow = http_flow(json!({"method":"GET","url":"https://api.example.com/x"}));
+    flow["nodes"][1]["credentials"] = json!({"httpBasicAuth":{"id":"a"}});
+    assert!(validate(&flow).is_err());
 }
 
 #[tokio::test]

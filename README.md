@@ -8,12 +8,12 @@
 
 | | |
 |---|---|
-| 版本 | **0.6.0** |
+| 版本 | **0.7.0** |
 | 运行时 | Rust（`rust-toolchain.toml` 固定）+ tokio 多线程 |
 | 存储 | PostgreSQL 16（元数据）、Redis 7（Streams 队列） |
 | 对外接口 | 25 条 REST 路径 / 32 个操作，OpenAPI 3.0 契约 |
 | 节点 | 12 种：触发器、数据库、数据处理、控制流、子流程 |
-| 门禁 | rustfmt + clippy `-D warnings` + 62 项 Rust 测试 + 27 项集群黑盒测试 |
+| 门禁 | rustfmt + clippy `-D warnings` + 72 项 Rust 测试 + 27 项集群黑盒测试 |
 
 ![在画布中为订单配置两个条件分支](ui/editor.png)
 
@@ -32,7 +32,7 @@
 | **n8n 公共 API 兼容** | 工作流、凭据、执行记录都按 n8n 的请求/响应形状收发；`X-N8N-API-KEY` 鉴权；导出的工作流 JSON 可直接 POST 上来跑 |
 | **12 种节点** | `manualTrigger`、`webhook`、`scheduleTrigger`、`postgres`、`mySql`、`httpRequest`、`set`、`if`、`code`、`noOp`、`executeWorkflow`、`executeWorkflowTrigger` |
 | **参数化 SQL** | `$1/$2` 占位符 + `options.queryReplacement` 绑定；支持批量、事务批处理；只接受静态 SQL 正文 |
-| **表达式引擎** | 自研文法：算术、比较、三元、`??`、可选链 `?.`、下标、箭头函数与集合方法、`$now` / `$today` / `$items()` / `$env`、方法白名单、跨节点 `$node["X"]`、模板插值；缺失字段直接报错（带路径），不再静默写 NULL。不是 JS 运行时，语法的边界写在[表达式语言](docs/expressions.md)里，前端准入即校验（400 带精确原因），不等到运行时才炸 |
+| **表达式引擎** | 自研文法：算术、比较、三元、`??`、可选链 `?.`、下标、展开 `[...a, x]` / `{...a, k}`、箭头函数与集合方法（含 `slice` `concat` `sort` `reverse` `flat`）、`$if()`（惰性）、`$jmespath()`（JMESPath 子集，18 个函数）、`$now`（含 `setZone` / `zone` / `toFormat(pattern, zone)`）/ `$today` / `$items()` / `$env`、方法白名单、跨节点 `$node["X"]`、模板插值；缺失字段直接报错（带路径），不再静默写 NULL。不是 JS 运行时，语法的边界写在[表达式语言](docs/expressions.md)里，前端准入即校验（400 带精确原因），不等到运行时才炸 |
 | **节点级错误策略** | `onError`（停止 / 继续常规输出 / 继续错误输出）、`continueOnFail`、`retryOnFail` + `maxTries` + `waitBetweenTries`，端口语义与 n8n 一致 |
 | **子工作流** | `executeWorkflow` 支持按 ID 或内嵌参数调用，`executeWorkflowTrigger` 接收父流程输入，递归上限 5 层 |
 | **数据溯源** | 引擎按 n8n 的 `pairedItem` 语义在节点间对齐数据，多分支、多输入、一对多展开时不会串行；歧义时明确报错而不是猜 |
@@ -107,8 +107,9 @@
 | 0.4.1-rc.1（+ `LISTEN/NOTIFY` 唤醒） | 6.03 – 6.12 ms | 8.38 – 10.14 ms |
 | **0.5.0**（0.5 轮实测，同机另有 2 个实例在线） | 7.78 – 8.38 ms | 14.05 – 14.24 ms |
 | **0.6.0**（表达式改造后复测，同机干扰相同） | 7.89 ms | 13.94 ms |
+| **0.7.0**（HTTP 重写 + 分页后复测） | 7.95 ms | 15.08 ms |
 
-0.5 的 P95 比 rc.1 高一档，是本轮测量时同机还有两个别的实例在跑、负载不均导致的；P50 仍在 8 ms 以内。0.6.0 只动表达式和 HTTP 节点的准入/取值，没有碰调度路径，复测落在同一区间。方法、原始数据和干扰说明都在[评审和验证记录](docs/verification.md)。
+0.5 的 P95 比 rc.1 高一档，是本轮测量时同机还有两个别的实例在跑、负载不均导致的；P50 仍在 8 ms 以内。0.6.0 只动表达式和 HTTP 节点的准入/取值，0.7.0 加了 HTTP 参数面与分页循环，两者都没碰调度路径，复测落在同一区间。方法、原始数据和干扰说明都在[评审和验证记录](docs/verification.md)。
 
 ## 快速开始
 
@@ -158,7 +159,7 @@ curl --noproxy '*' -fsS -H "X-N8N-API-KEY: $key" "$api/executions/$job?includeDa
 | 处理 | `set` / `code` | 字段赋值与改写；Code 支持 QuickJS / Python / Rhai 三种语言 |
 | 控制流 | `if` / `noOp` | 条件分流（真/假端口）、占位节点 |
 | 子流程 | `executeWorkflow` / `executeWorkflowTrigger` | 内联调用子流程，或作为子流程入口接收父输入 |
-| 出站 | `httpRequest` | 需要配置 `RUSTFLOW_HTTP_ORIGINS` 白名单；URL 可以是静态地址，也可以是 `=https://api/jobs/{{ $json.id }}` 形式，每个 item 解析出的 origin 各自校验 |
+| 出站 | `httpRequest` | 需要配置 `RUSTFLOW_HTTP_ORIGINS` 白名单；URL 可静态或 `=https://api/jobs/{{ $json.id }}`；支持查询参数、自定义头、Basic / Header / Query 三种凭据、json / raw / form 请求体、`neverError`、text 响应，以及 `responseContainsNextURL` 分页（`$response` + `nextURL`，单 item 最多 20 页，每跳 origin 单独校验） |
 
 新增一种节点只需要动三个地方——在 `src/engine/nodes/` 加执行器、在注册表登记参数与端口、在 OpenAPI 补类型枚举，前端菜单自动出现。完整步骤见[引擎与扩展](docs/engine.md)。
 
@@ -170,7 +171,8 @@ curl --noproxy '*' -fsS -H "X-N8N-API-KEY: $key" "$api/executions/$job?includeDa
 | --- | --- |
 | n8n 公共 API | 工作流 / 凭据 / 执行记录 / 节点目录 / 集群状态，25 条路径 32 个操作 |
 | n8n 工作流 JSON | 可导入；旧版 `Set`、`If` 自动升级；未知节点在导入预览里报错，不静默丢弃 |
-| 表达式 | 自研子集：支持 `$now` / `$today` / `$items()` / `$env`（白名单）/ 箭头函数与 `map` `filter` `find` `some` `every` `reduce`；HTTP URL 可插值；**缺失字段报错而不是绑 NULL**，显式 `null` 仍为 NULL，`??` / `?.` 兜底 |
+| 表达式 | 自研子集：`$now`（含时区）/ `$today` / `$items()` / `$env`（白名单）/ `$if()` / `$jmespath()`（子集，无 `&expr`）/ 箭头函数与 `map` `filter` `find` `some` `every` `reduce` `slice` `concat` `sort` `reverse` `flat` / 数组与对象展开；HTTP URL 与分页 `nextURL` 可插值；**缺失字段报错而不是绑 NULL**，显式 `null` 仍为 NULL，`??` / `?.` 兜底 |
+| HTTP 节点 | 参数面按 n8n v4.2 实现常用子集；`paginationMode=updateAParameterInEachRequest` 与 `receiveSpecificStatusCodes` 未实现，保存时显式报错 |
 | 队列协议 | 自有实现（Redis Streams + 自定义任务协议），**不能**与 n8n 的 Bull 队列或官方 Runner 混跑 |
 | 未覆盖 | n8n 私有编辑器 API、用户与项目级权限、`AI Agent` / `Loop` / `Merge` 等进阶节点 |
 | 交付语义 | 至少一次：业务库提交与队列确认分开，写入请自带唯一业务键；一个节点的事务不回滚别人已提交的写入 |
@@ -183,10 +185,11 @@ src/
 ├── api/                 # 控制平面：工作流、凭据、执行、Webhook、OpenAPI
 │   └── import.rs        #   导入预览（863 行）：换算、校验、告警，不落库
 ├── engine/              # 数据平面：建图、调度、节点执行
-│   ├── params/expr.rs   #   表达式解析与求值（2053 行，11 级优先级、箭头函数、日期与环境变量）
-│   ├── params.rs        #   参数编译（541 行）：准入期编译成模板，执行期只绑定
+│   ├── params/expr.rs   #   表达式解析与求值（2296 行，11 级优先级、箭头函数、日期与环境变量）
+│   ├── params/jmespath.rs #   JMESPath 子集（935 行，投影 / 过滤 / 管道 / 18 个函数）
+│   ├── params.rs        #   参数编译（572 行）：准入期编译成模板，执行期只绑定
 │   ├── lineage.rs       #   配对溯源（481 行）
-│   └── nodes/           #   12 个节点的执行器，含 subflow.rs 子流程内联
+│   └── nodes/           #   12 个节点的执行器，含 http.rs 分页与 subflow.rs 子流程内联
 ├── tasks/               # Task Runner：任务协议、沙箱、三种语言运行时
 ├── queue.rs             # 消费组、租约、重投
 ├── stream.rs            # Redis Streams 封装
@@ -197,10 +200,10 @@ ui/                      # 前端：HTML + 原生 JS，零构建，编译期嵌�
 
 | 指标 | 数值 |
 | --- | --- |
-| Rust 源码 | 11,822 行 / 36 个文件 |
-| 测试代码 | 1,256 行（27 项集群黑盒用例 + 64 项单元测试） |
-| 前端 | 1,580 行（零构建，产物内嵌） |
-| 文档 | 732 行（6 篇 Markdown + OpenAPI 契约，均在 `docs/`） |
+| Rust 源码 | 13,951 行 / 37 个文件 |
+| 测试代码 | 1,256 行（`tests/*.py`，27 项集群黑盒用例；另有 72 项 Rust 单测） |
+| 前端 | 1,611 行（零构建，产物内嵌） |
+| 文档 | 2,049 行（6 篇 Markdown + OpenAPI 契约，均在 `docs/`） |
 
 ## 文档
 
@@ -224,7 +227,8 @@ ui/                      # 前端：HTML + 原生 JS，零构建，编译期嵌�
 
 - 子流程按执行 ID 持久化父子关系，固定版本，支持异步与取消传播。
 - 补齐 `Merge`、`Loop`、`Switch`、`Wait` 等控制流节点，向 n8n 节点库的常用子集靠拢。
-- 表达式继续向 n8n 靠：`$jmespath()`、`$if()`、对象合并与日期时区选项；HTTP 节点的动态鉴权与自定义头。
+- 表达式继续向 n8n 靠：JMESPath 补齐 `&expr`（`sort_by` / `max_by` / `min_by`）与多选哈希、`$vars`、对象 `.length`。
+- HTTP 分页补齐 `updateAParameterInEachRequest` 与按状态码结束；`multipart` / `binaryData` 请求体。
 - 用 n8n 模板抽样做准入通过率基线，把「兼容到什么程度」变成可持续测量的数字。
 - 多机长时间压测与重复写入演练，出正式的交付语义说明。
 

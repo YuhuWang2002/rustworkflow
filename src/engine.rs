@@ -4,7 +4,9 @@ mod lineage;
 mod nodes;
 pub use nodes::catalog;
 pub fn credential_type(node: &Value) -> Option<&'static str> {
-    nodes::spec(node["type"].as_str()?).ok()?.credential
+    nodes::spec(node["type"].as_str()?)
+        .ok()?
+        .credential_type(node)
 }
 mod params;
 mod postgres;

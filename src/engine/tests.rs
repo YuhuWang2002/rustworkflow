@@ -1161,3 +1161,410 @@ async fn http_urls_accept_templates_but_reject_authority_changes() {
         assert!(validate(&flow).is_err(), "{bad}");
     }
 }
+
+// --- P0 transform and flow nodes ---
+
+fn p0_flow(nodes: Value, connections: Value) -> Value {
+    json!({"name":"p0","nodes":nodes,"connections":connections})
+}
+
+fn number_rule(left: &str, op: &str, right: f64) -> Value {
+    json!({
+        "options":{"caseSensitive":true,"typeValidation":"strict","version":2},
+        "conditions":[{"id":"c","leftValue":left,"operator":{"type":"number","operation":op},"rightValue":right}],
+        "combinator":"and"
+    })
+}
+
+async fn node_rows(flow: &Value, node: &str, items: &[Value]) -> Vec<Value> {
+    let result = run(flow, "Start", items, &HashMap::new(), "1").await;
+    assert!(result.get("error").is_none(), "{}", result["error"]);
+    assert!(
+        result["runData"].get(node).is_some(),
+        "node {node} never ran"
+    );
+    result["runData"][node][0]["data"]["main"][0]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn filter_keeps_matching_items_with_paired_provenance() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"F","type":"n8n-nodes-base.filter","parameters":{"conditions":number_rule("={{ $json.v }}","gt",1.)}},
+            {"name":"End","type":"n8n-nodes-base.noOp"}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"F","type":"main","index":0}]]},
+            "F":{"main":[[{"node":"End","type":"main","index":0}]]}
+        }),
+    );
+    let rows = node_rows(
+        &flow,
+        "F",
+        &[json!({"v":1}), json!({"v":2}), json!({"v":3})],
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["json"], json!({"v":2}));
+    assert_eq!(rows[0]["pairedItem"]["item"], 1);
+    assert_eq!(rows[1]["json"], json!({"v":3}));
+}
+
+#[tokio::test]
+async fn sort_orders_by_fields_descending_and_keeps_ties_stable() {
+    let sort = |fields: Value| {
+        p0_flow(
+            json!([
+                {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                {"name":"S","type":"n8n-nodes-base.sort","parameters":{"type":"simple","sortFieldsUi":{"sortField":fields}}},
+                {"name":"End","type":"n8n-nodes-base.noOp"}
+            ]),
+            json!({
+                "Start":{"main":[[{"node":"S","type":"main","index":0}]]},
+                "S":{"main":[[{"node":"End","type":"main","index":0}]]}
+            }),
+        )
+    };
+    let input = [json!({"v":3}), json!({"v":1}), json!({"v":2})];
+    let rows = node_rows(
+        &sort(json!([{"fieldName":"v","order":"ascending"}])),
+        "S",
+        &input,
+    )
+    .await;
+    let values: Vec<i64> = rows
+        .iter()
+        .map(|r| r["json"]["v"].as_i64().unwrap())
+        .collect();
+    assert_eq!(values, [1, 2, 3]);
+    let indices: Vec<i64> = rows
+        .iter()
+        .map(|r| r["pairedItem"]["item"].as_i64().unwrap())
+        .collect();
+    assert_eq!(indices, [1, 2, 0]);
+
+    let rows = node_rows(
+        &sort(json!([{"fieldName":"v","order":"descending"}])),
+        "S",
+        &input,
+    )
+    .await;
+    let values: Vec<i64> = rows
+        .iter()
+        .map(|r| r["json"]["v"].as_i64().unwrap())
+        .collect();
+    assert_eq!(values, [3, 2, 1]);
+
+    // Multi-key with a stable tie-break on the original order.
+    let tie = [
+        json!({"a":1,"b":2}),
+        json!({"a":1,"b":1}),
+        json!({"a":0,"b":9}),
+    ];
+    let rows = node_rows(
+        &sort(json!([{"fieldName":"a","order":"ascending"},{"fieldName":"b","order":"ascending"}])),
+        "S",
+        &tie,
+    )
+    .await;
+    let keys: Vec<(i64, i64)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["json"]["a"].as_i64().unwrap(),
+                r["json"]["b"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(keys, [(0, 9), (1, 1), (1, 2)]);
+}
+
+#[tokio::test]
+async fn aggregate_collapses_every_item_into_one() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"A","type":"n8n-nodes-base.aggregate","parameters":{"aggregate":"aggregateAllItemData","destinationFieldName":"data"}},
+            {"name":"End","type":"n8n-nodes-base.noOp"}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"A","type":"main","index":0}]]},
+            "A":{"main":[[{"node":"End","type":"main","index":0}]]}
+        }),
+    );
+    let rows = node_rows(&flow, "A", &[json!({"v":1}), json!({"v":2})]).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["json"], json!({"data":[{"v":1},{"v":2}]}));
+}
+
+#[tokio::test]
+async fn limit_keeps_head_or_tail() {
+    let limit = |max: i64, keep: &str| {
+        p0_flow(
+            json!([
+                {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                {"name":"L","type":"n8n-nodes-base.limit","parameters":{"maxItems":max,"keep":keep}},
+                {"name":"End","type":"n8n-nodes-base.noOp"}
+            ]),
+            json!({
+                "Start":{"main":[[{"node":"L","type":"main","index":0}]]},
+                "L":{"main":[[{"node":"End","type":"main","index":0}]]}
+            }),
+        )
+    };
+    let input = [json!({"v":1}), json!({"v":2}), json!({"v":3})];
+    let rows = node_rows(&limit(2, "firstItems"), "L", &input).await;
+    assert_eq!(rows[0]["pairedItem"]["item"], 0);
+    assert_eq!(rows.last().unwrap()["pairedItem"]["item"], 1);
+    let rows = node_rows(&limit(2, "lastItems"), "L", &input).await;
+    assert_eq!(rows[0]["pairedItem"]["item"], 1);
+    assert_eq!(rows.last().unwrap()["pairedItem"]["item"], 2);
+}
+
+#[tokio::test]
+async fn remove_duplicates_keeps_first_and_drops_consecutive() {
+    let dedupe = |operation: &str| {
+        p0_flow(
+            json!([
+                {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                {"name":"D","type":"n8n-nodes-base.removeDuplicates","parameters":{"operation":operation,"compare":"allFields"}},
+                {"name":"End","type":"n8n-nodes-base.noOp"}
+            ]),
+            json!({
+                "Start":{"main":[[{"node":"D","type":"main","index":0}]]},
+                "D":{"main":[[{"node":"End","type":"main","index":0}]]}
+            }),
+        )
+    };
+    let input = [
+        json!({"v":1}),
+        json!({"v":1}),
+        json!({"v":2}),
+        json!({"v":1}),
+    ];
+    let rows = node_rows(&dedupe("removeDuplicates"), "D", &input).await;
+    let indices: Vec<i64> = rows
+        .iter()
+        .map(|r| r["pairedItem"]["item"].as_i64().unwrap())
+        .collect();
+    assert_eq!(indices, [0, 2]);
+    let rows = node_rows(&dedupe("removeConsecutiveDuplicates"), "D", &input).await;
+    let indices: Vec<i64> = rows
+        .iter()
+        .map(|r| r["pairedItem"]["item"].as_i64().unwrap())
+        .collect();
+    assert_eq!(indices, [0, 2, 3]);
+}
+
+#[tokio::test]
+async fn split_out_explodes_arrays_objects_and_carries_other_fields() {
+    let split = |parameters: Value| {
+        p0_flow(
+            json!([
+                {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                {"name":"S","type":"n8n-nodes-base.splitOut","parameters":parameters},
+                {"name":"End","type":"n8n-nodes-base.noOp"}
+            ]),
+            json!({
+                "Start":{"main":[[{"node":"S","type":"main","index":0}]]},
+                "S":{"main":[[{"node":"End","type":"main","index":0}]]}
+            }),
+        )
+    };
+    let rows = node_rows(
+        &split(json!({"fieldToSplitOut":"items","include":"noOtherFields","destinationFieldName":"value"})),
+        "S",
+        &[json!({"items":[1,2,3]})],
+    ).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["json"], json!({"value":1}));
+    assert_eq!(rows[2]["pairedItem"]["item"], 0);
+
+    let rows = node_rows(
+        &split(json!({"fieldToSplitOut":"map","include":"allOtherFields","destinationFieldName":"value"})),
+        "S",
+        &[json!({"map":{"a":1,"b":2},"tag":"t"})],
+    ).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["json"], json!({"key":"a","value":1,"tag":"t"}));
+    assert_eq!(rows[1]["json"], json!({"key":"b","value":2,"tag":"t"}));
+}
+
+#[tokio::test]
+async fn switch_routes_items_across_dynamic_ports() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"R","type":"n8n-nodes-base.switch","parameters":{
+                "mode":"rules",
+                "rules":{"values":[
+                    {"conditions":number_rule("={{ $json.v }}","gte",10.),"renameOutput":false,"outputKey":"big"}
+                ]},
+                "options":{"fallbackOutput":"extra"}
+            }},
+            {"name":"High","type":"n8n-nodes-base.noOp","position":[400,0]},
+            {"name":"Other","type":"n8n-nodes-base.noOp","position":[400,200]}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"R","type":"main","index":0}]]},
+            "R":{"main":[
+                [{"node":"High","type":"main","index":0}],
+                [{"node":"Other","type":"main","index":0}]
+            ]}
+        }),
+    );
+    let result = run(
+        &flow,
+        "Start",
+        &[json!({"v":20}), json!({"v":5})],
+        &HashMap::new(),
+        "1",
+    )
+    .await;
+    assert!(result.get("error").is_none(), "{}", result["error"]);
+    let routed = &result["runData"]["R"][0]["data"]["main"];
+    assert_eq!(routed[0].as_array().unwrap().len(), 1);
+    assert_eq!(routed[0][0]["json"], json!({"v":20}));
+    assert_eq!(routed[0][0]["pairedItem"]["item"], 0);
+    assert_eq!(routed[1][0]["json"], json!({"v":5}));
+    assert_eq!(routed[1][0]["pairedItem"]["item"], 1);
+}
+
+#[tokio::test]
+async fn merge_append_joins_branches_even_when_one_is_empty() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Left","type":"n8n-nodes-base.noOp","position":[200,0]},
+            {"name":"Right","type":"n8n-nodes-base.filter","position":[200,200],"parameters":{"conditions":number_rule("={{ $json.v }}","gt",100.)}},
+            {"name":"Merge","type":"n8n-nodes-base.merge","parameters":{"mode":"append"}},
+            {"name":"End","type":"n8n-nodes-base.noOp"}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"Left","type":"main","index":0},{"node":"Right","type":"main","index":0}]]},
+            "Left":{"main":[[{"node":"Merge","type":"main","index":0}]]},
+            "Right":{"main":[[{"node":"Merge","type":"main","index":1}]]},
+            "Merge":{"main":[[{"node":"End","type":"main","index":0}]]}
+        }),
+    );
+    // Right filters everything out, but merge still waits for its (empty) arrival.
+    let rows = node_rows(&flow, "Merge", &[json!({"v":1})]).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["json"], json!({"v":1}));
+}
+
+#[tokio::test]
+async fn merge_combine_by_fields_joins_the_second_branch() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Left","type":"n8n-nodes-base.noOp","position":[200,0]},
+            {"name":"Right","type":"n8n-nodes-base.filter","position":[200,200],"parameters":{"conditions":number_rule("={{ $json.v }}","gt",1.)}},
+            {"name":"Merge","type":"n8n-nodes-base.merge","parameters":{"mode":"combineByFields","fieldsToMatchString":"v"}},
+            {"name":"End","type":"n8n-nodes-base.noOp"}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"Left","type":"main","index":0},{"node":"Right","type":"main","index":0}]]},
+            "Left":{"main":[[{"node":"Merge","type":"main","index":0}]]},
+            "Right":{"main":[[{"node":"Merge","type":"main","index":1}]]},
+            "Merge":{"main":[[{"node":"End","type":"main","index":0}]]}
+        }),
+    );
+    let rows = node_rows(
+        &flow,
+        "Merge",
+        &[json!({"v":1,"a":"x"}), json!({"v":2,"a":"y"})],
+    )
+    .await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["json"], json!({"v":2,"a":"y"}));
+}
+
+#[tokio::test]
+async fn wait_passes_through_and_long_blocks_are_rejected() {
+    let wait = |parameters: Value| {
+        p0_flow(
+            json!([
+                {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                {"name":"W","type":"n8n-nodes-base.wait","parameters":parameters},
+                {"name":"End","type":"n8n-nodes-base.noOp"}
+            ]),
+            json!({
+                "Start":{"main":[[{"node":"W","type":"main","index":0}]]},
+                "W":{"main":[[{"node":"End","type":"main","index":0}]]}
+            }),
+        )
+    };
+    let rows = node_rows(
+        &wait(json!({"resume":"timeInterval","amount":0,"unit":"seconds"})),
+        "W",
+        &[json!({"v":1})],
+    )
+    .await;
+    assert_eq!(rows[0]["json"], json!({"v":1}));
+    assert_eq!(rows[0]["pairedItem"]["item"], 0);
+    let flow = wait(json!({"resume":"timeInterval","amount":1,"unit":"hours"}));
+    let error = validate(&flow).unwrap_err();
+    assert!(error.contains("30s"), "{error}");
+    let flow = wait(json!({"resume":"webhook"}));
+    assert!(validate(&flow).is_err());
+}
+
+#[tokio::test]
+async fn stop_and_error_fails_the_execution_with_the_message() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"S","type":"n8n-nodes-base.stopAndError","parameters":{"errorMessage":"boom"}}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"S","type":"main","index":0}]]}
+        }),
+    );
+    let result = run(&flow, "Start", &[json!({})], &HashMap::new(), "1").await;
+    assert_eq!(result["error"]["message"], "boom");
+    assert_eq!(result["runData"]["S"][0]["executionStatus"], "error");
+}
+
+#[test]
+fn p0_nodes_reject_unsupported_modes_at_admission() {
+    let flow = |kind: &str, parameters: Value| {
+        p0_flow(
+            json!([
+                {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+                {"name":"N","type":kind,"parameters":parameters},
+                {"name":"End","type":"n8n-nodes-base.noOp"}
+            ]),
+            json!({
+                "Start":{"main":[[{"node":"N","type":"main","index":0}]]},
+                "N":{"main":[[{"node":"End","type":"main","index":0}]]}
+            }),
+        )
+    };
+    assert!(
+        validate(&flow(
+            "n8n-nodes-base.sort",
+            json!({"type":"random","sortFieldsUi":{"sortField":[{"fieldName":"v"}]}})
+        ))
+        .is_err()
+    );
+    assert!(
+        validate(&flow(
+            "n8n-nodes-base.merge",
+            json!({"mode":"combineBySql"})
+        ))
+        .is_err()
+    );
+    assert!(validate(&flow("n8n-nodes-base.switch", json!({"mode":"expression"}))).is_err());
+    assert!(
+        validate(&flow(
+            "n8n-nodes-base.merge",
+            json!({"mode":"append","numberInputs":6})
+        ))
+        .is_err()
+    );
+}

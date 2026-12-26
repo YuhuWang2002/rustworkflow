@@ -8,6 +8,10 @@ pub(super) struct Node<'a> {
     pub op: Box<dyn nodes::Node + 'a>,
     pub spec: &'static nodes::NodeSpec,
     pub next: Vec<Vec<usize>>,
+    pub next_in: Vec<Vec<usize>>,
+    pub join: Option<Vec<usize>>,
+    pub out_count: usize,
+    pub in_count: usize,
     pub disabled: bool,
     pub execute_once: bool,
     pub always_output: bool,
@@ -48,12 +52,17 @@ impl<'a> Node<'a> {
         };
         let kind = raw["type"].as_str().ok_or("missing node type")?;
         let spec = nodes::spec(kind)?;
+        let out_count = spec
+            .outputs_of
+            .map(|f| f(raw))
+            .unwrap_or(spec.outputs.len());
+        let input_count = spec.inputs_of.map(|f| f(raw)).unwrap_or(1);
         let error_port = match raw.get("onError") {
             None if legacy => Some(0),
             None => None,
             Some(v) if v == "stopWorkflow" => None,
             Some(v) if v == "continueRegularOutput" => Some(0),
-            Some(v) if v == "continueErrorOutput" => Some(spec.outputs.len()),
+            Some(v) if v == "continueErrorOutput" => Some(out_count),
             _ => return Err("invalid onError policy".into()),
         };
         let op = if disabled {
@@ -66,10 +75,11 @@ impl<'a> Node<'a> {
             raw,
             op,
             spec,
-            next: vec![
-                Vec::new();
-                spec.outputs.len() + usize::from(error_port == Some(spec.outputs.len()))
-            ],
+            next: vec![Vec::new(); out_count + usize::from(error_port == Some(out_count))],
+            next_in: vec![Vec::new(); out_count + usize::from(error_port == Some(out_count))],
+            join: None,
+            out_count,
+            in_count: input_count,
             disabled,
             execute_once: !disabled && flag("executeOnce")?,
             always_output: !disabled && flag("alwaysOutputData")?,
@@ -103,6 +113,8 @@ impl<'a> Plan<'a> {
         let mut nodes = Vec::new();
         let mut names = HashMap::new();
         let mut ids = HashSet::new();
+        // (target, input port, source) — resolved into join arrival budgets below.
+        let mut join_edits: Vec<(usize, usize, usize)> = Vec::new();
         for node in raw {
             let name = node["name"]
                 .as_str()
@@ -153,8 +165,8 @@ impl<'a> Plan<'a> {
                     .as_array()
                     .ok_or("expected an array of main connections")?
                 {
-                    if edge["type"] != "main" || edge["index"] != 0 {
-                        return Err("only main input 0 is supported".into());
+                    if edge["type"] != "main" {
+                        return Err("only main connections are supported".into());
                     }
                     let target = edge["node"].as_str().ok_or("missing destination node")?;
                     let &to = names
@@ -163,13 +175,37 @@ impl<'a> Plan<'a> {
                     if nodes[to].spec.trigger {
                         return Err(format!("trigger {target} cannot have an input"));
                     }
+                    let in_port = edge["index"].as_u64().unwrap_or(0) as usize;
+                    // Join-style nodes receive one input per declared port; every
+                    // other node type only reads input 0.
+                    let allowed = if nodes[to].spec.join_inputs {
+                        nodes[to].in_count
+                    } else {
+                        1
+                    };
+                    if in_port >= allowed {
+                        return Err(format!(
+                            "{target}: only main inputs 0..{} are supported",
+                            allowed.saturating_sub(1)
+                        ));
+                    }
                     if nodes[from].next[port].contains(&to) {
                         return Err(format!("duplicate connection: {source} -> {target}"));
                     }
                     nodes[from].next[port].push(to);
+                    nodes[from].next_in[port].push(in_port);
+                    if nodes[to].spec.join_inputs {
+                        join_edits.push((to, in_port, from));
+                    }
                 }
                 if v1 {
-                    nodes[from].next[port].sort_by(|&a, &b| {
+                    // Keep (target, input port) pairs aligned while ordering by position.
+                    let mut pairs: Vec<(usize, usize)> = nodes[from].next[port]
+                        .iter()
+                        .zip(&nodes[from].next_in[port])
+                        .map(|(&t, &p)| (t, p))
+                        .collect();
+                    pairs.sort_by(|&(a, _), &(b, _)| {
                         let pos = |idx: usize, axis: usize| {
                             raw[idx]["position"][axis].as_f64().unwrap_or(0.)
                         };
@@ -177,12 +213,35 @@ impl<'a> Plan<'a> {
                             .total_cmp(&pos(b, 1))
                             .then_with(|| pos(a, 0).total_cmp(&pos(b, 0)))
                     });
+                    let (targets, inputs): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+                    nodes[from].next[port] = targets;
+                    nodes[from].next_in[port] = inputs;
                 }
             }
         }
         let mut costs = vec![None; nodes.len()];
         for i in 0..nodes.len() {
             visits(&nodes, &mut costs, i)?;
+        }
+        // A join node runs once every declared input has delivered the number of
+        // arrivals its upstreams will produce. That budget is each upstream's own
+        // execution count, not the subtree total `visits` reports.
+        let mut parents: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nodes.len()];
+        for (from, node) in nodes.iter().enumerate() {
+            for (port, targets) in node.next.iter().enumerate() {
+                for (&to, &in_port) in targets.iter().zip(&node.next_in[port]) {
+                    parents[to].push((from, in_port));
+                }
+            }
+        }
+        let mut own = vec![None; nodes.len()];
+        for (to, in_port, from) in join_edits {
+            let arrivals = own_runs(&nodes, &parents, &mut own, from).min(512);
+            let ports = nodes[to].in_count;
+            let join = nodes[to].join.get_or_insert_with(|| vec![0; ports]);
+            if let Some(slot) = join.get_mut(in_port) {
+                *slot += arrivals;
+            }
         }
         Ok(Plan { nodes, v1 })
     }
@@ -205,4 +264,35 @@ fn visits(nodes: &[Node<'_>], costs: &mut [Option<usize>], i: usize) -> Result<u
     }
     costs[i] = Some(count);
     Ok(count)
+}
+
+/// How many times a node itself runs: triggers run once; join-style nodes fire
+/// once per completed input set; anything else runs once per incoming arrival.
+/// Memoized with a zero sentinel so cycles collapse pessimistically (the
+/// `visits` budget still rejects real cycles outright).
+fn own_runs(
+    nodes: &[Node<'_>],
+    parents: &[Vec<(usize, usize)>],
+    memo: &mut [Option<usize>],
+    i: usize,
+) -> usize {
+    if let Some(n) = memo[i] {
+        return n;
+    }
+    memo[i] = Some(0);
+    let count = if nodes[i].spec.trigger {
+        1
+    } else {
+        let arrivals: usize = parents[i]
+            .iter()
+            .map(|&(p, _)| own_runs(nodes, parents, memo, p))
+            .sum();
+        if nodes[i].spec.join_inputs {
+            usize::from(arrivals > 0)
+        } else {
+            arrivals
+        }
+    };
+    memo[i] = Some(count);
+    count
 }

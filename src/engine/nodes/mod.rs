@@ -1,7 +1,9 @@
 //! One definition per node, shared by admission, graph execution, API and editor.
 mod code;
 mod condition;
+mod data;
 mod fields;
+mod flow;
 mod http;
 mod subflow;
 use super::{Context, postgres::Query};
@@ -22,6 +24,12 @@ pub(super) struct NodeSpec {
     pub kind: &'static str,
     pub trigger: bool,
     pub outputs: &'static [&'static str],
+    /// Dynamic output-port count, derived from node parameters (e.g. `switch`).
+    pub outputs_of: Option<fn(&Value) -> usize>,
+    /// Number of input ports, derived from node parameters (e.g. `merge`).
+    pub inputs_of: Option<fn(&Value) -> usize>,
+    /// Nodes that must receive every declared input before they run (e.g. `merge`).
+    pub join_inputs: bool,
     /// The credential kind a node of this type always uses (databases).
     pub credential: Option<&'static str>,
     /// Every credential kind this node type accepts, for the editor.
@@ -42,6 +50,9 @@ impl NodeSpec {
             build,
             trigger: false,
             outputs: &["main"],
+            outputs_of: None,
+            inputs_of: None,
+            join_inputs: false,
             credential: None,
             credentials: &[],
             credential_of: |_| None,
@@ -138,6 +149,16 @@ static REGISTRY: LazyLock<Vec<NodeSpec>> = LazyLock::new(|| {
         condition::spec(),
         http::spec(),
         code::spec(),
+        data::filter_spec(),
+        data::sort_spec(),
+        data::aggregate_spec(),
+        data::limit_spec(),
+        data::remove_duplicates_spec(),
+        data::split_out_spec(),
+        flow::switch_spec(),
+        flow::merge_spec(),
+        flow::wait_spec(),
+        flow::stop_and_error_spec(),
         subflow::execute_spec(),
         subflow::trigger_spec(),
         NodeSpec::new(

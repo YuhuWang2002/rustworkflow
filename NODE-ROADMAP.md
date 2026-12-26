@@ -29,27 +29,30 @@
 | `httpRequest` 50.3% | ⚠️ **不可用** | `src/engine/nodes/http.rs` 直接拒绝 `sendHeaders` / `sendQuery` / 任何 `authentication` / 任何凭据，只能"无认证静态 URL" |
 | `if` 45.1% | ✅ | 两个输出端口 |
 | `webhook` 18.1% | ✅ | 白名单请求头、三种响应模式 |
-| `merge` 19.6% | ⚠️ 隐式 | 多条分支汇合会重复执行下游，但没有 `merge` 的 append/combine/choose-branch 语义 |
+| `merge` 19.6% | ✅ 0.8.0 | append / chooseBranch / combineByFields / combineByPosition / combineAll（2–4 输入端口，等齐所有分支再执行，`pairedItem` 溯源延续） |
 | `agent` 33.9% / `lmChatOpenAi` 23.6% | ❌ | 无 |
 | `googleSheets` 33% / `gmail` 20.5% / `slack` 14.9% | ❌ | 无，且不建议自己写（见下） |
-| `switch` / `wait` / `splitInBatches` / `filter` / `sort` / `aggregate` / `limit` / `removeDuplicates` / `splitOut` | ❌ | n8n v3 把原来的 Item Lists 拆成了这 6 个 Transform 节点，全在 `nodes-base/nodes/Transform/` 下，都是纯数据处理 |
+| `filter` / `sort` / `aggregate` / `limit` / `removeDuplicates` / `splitOut` | ✅ 0.8.0 | Transform 六件套，纯 JSON 变换，参数形状对齐 n8n 导出格式（`nodes-base/nodes/Transform/`） |
+| `switch` | ✅ 0.8.0 | 规则数即输出端口数，支持 fallback 端口与 allMatchingOutputs，与 `if` 共用 v2 条件文法 |
+| `wait` | ✅ 0.8.0 | 阻塞 ≤ 30 秒（timeInterval / specificTime）；更长等待需要调度器唤醒，暂未实现 |
+| `splitInBatches` | ❌ | 依赖执行挂起/唤醒机制（`wait_till` + scheduler），随 P0 第 4 条的完整版一起做 |
 | `executeWorkflow` | ✅ | 参数对齐 n8n 导出格式（`__rl` id、`workflowInputs` 映射、`mode`、`waitForSubWorkflow`），内联执行、递归上限 5 层 |
 
 **最重要的一条判断：`httpRequest` 的认证是当前性价比最高的一个改动。** n8n 自己也是这么定位的——没有专用节点时，"一次配置好的请求"就能接任何 REST API。我们把认证、header、query 全禁掉，等于把 n8n 500+ 集成的兜底路径砍了，用户遇到没实现的 SaaS 就只能放弃。修这一处，比新写 20 个集成节点有用。
 
 ## 分四层补，按收益排序
 
-### P0 · 引擎能力（1–2 周）：让画布能表达真实逻辑
+### P0 · 引擎能力（1–2 周）：让画布能表达真实逻辑 —— 0.8.0 已落地大半
 
 都是纯数据处理或引擎小改，复用现有 `NodeSpec` 注册表，单个节点 60–150 行 + 单测：
 
-1. **Transform 六件套**：`filter`、`sort`、`aggregate`、`limit`、`removeDuplicates`、`splitOut`。纯 JSON 变换，无外部依赖，一天一个。
-2. **`switch`**：if 的多路版本（n8n 里按规则集输出 N 路），端口数由规则数决定，`next` 已在 0.4 支持动态端口。
-3. **显式 `merge`**：`append` / `combineByKey` / `chooseBranch`，配 `executeOnce` 与 `pairedItem` 延续现有溯源。
-4. **`wait`**：秒级/到时间点。当前 worker 槽位是阻塞的，先做"阻塞 ≤ 30 s + 超过则落 `wait_till` 由 scheduler 唤醒"，与已有 `rf_executions.wait_till` 列对齐。
-5. **`splitInBatches`**：分批，依赖 4 的唤醒机制。
-6. **`executeWorkflow`**：子流程调用，递归深度与执行预算要设上限（现有 512 次节点执行上限可复用）。
-7. **`stopAndError` / `errorTrigger`**：配合 0.4 刚加的 `onError` / 错误输出端口，才算闭环。
+1. **Transform 六件套** ✅：`filter`、`sort`、`aggregate`、`limit`、`removeDuplicates`、`splitOut`（`src/engine/nodes/data.rs`）。
+2. **`switch`** ✅：if 的多路版本（n8n 里按规则集输出 N 路），端口数由规则数决定；引擎新增 `NodeSpec::outputs_of` 动态端口。
+3. **显式 `merge`** ✅：`append` / `chooseBranch` / `combineByFields` / `combineByPosition` / `combineAll`，引擎新增 `inputs_of` + `join_inputs`（等齐所有输入再执行），`pairedItem` 溯源延续（`src/engine/nodes/flow.rs`）。
+4. **`wait`** ⚠️ 部分：秒级/到时间点的阻塞等待（上限 30 秒）已实现；"超过则落 `wait_till` 由 scheduler 唤醒"暂缓，与已有 `rf_executions.wait_till` 列对齐后再补。
+5. **`splitInBatches`** ❌：分批，依赖 4 的唤醒机制，随完整版一起做。
+6. **`executeWorkflow`** ✅：已在 0.7 之前完成（子流程调用，递归深度与执行预算有上限）。
+7. **`stopAndError`** ✅ / **`errorTrigger`** ❌：stopAndError 按 `errorMessage` 终止执行；errorTrigger 需要 master 侧失败钩子，暂缓。
 
 做完这一层，`code + set + http + if + merge + switch + transform` 这套组合已覆盖普查里约 65% 的节点实例所表达的流程形状。
 

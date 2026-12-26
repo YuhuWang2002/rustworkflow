@@ -8,12 +8,12 @@
 
 | | |
 |---|---|
-| 版本 | **0.7.1** |
+| 版本 | **0.8.0** |
 | 运行时 | Rust（`rust-toolchain.toml` 固定）+ tokio 多线程 |
 | 存储 | PostgreSQL 16（元数据）、Redis 7（Streams 队列） |
 | 对外接口 | 25 条 REST 路径 / 32 个操作，OpenAPI 3.0 契约 |
-| 节点 | 12 种：触发器、数据库、数据处理、控制流、子流程 |
-| 门禁 | rustfmt + clippy `-D warnings` + 72 项 Rust 测试 + 27 项集群黑盒测试 |
+| 节点 | 22 种：触发器、数据库、数据处理、转换、控制流、子流程 |
+| 门禁 | rustfmt + clippy `-D warnings` + 87 项 Rust 测试 + 27 项集群黑盒测试 |
 
 ![在画布中为订单配置两个条件分支](ui/editor.png)
 
@@ -30,7 +30,7 @@
 | 能力 | 说明 |
 | --- | --- |
 | **n8n 公共 API 兼容** | 工作流、凭据、执行记录都按 n8n 的请求/响应形状收发；`X-N8N-API-KEY` 鉴权；导出的工作流 JSON 可直接 POST 上来跑 |
-| **12 种节点** | `manualTrigger`、`webhook`、`scheduleTrigger`、`postgres`、`mySql`、`httpRequest`、`set`、`if`、`code`、`noOp`、`executeWorkflow`、`executeWorkflowTrigger` |
+| **22 种节点** | 触发 `manualTrigger` `webhook` `scheduleTrigger`；数据库 `postgres` `mySql`；处理 `set` `code` `httpRequest`；转换 `filter` `sort` `aggregate` `limit` `removeDuplicates` `splitOut`；控制流 `if` `switch` `merge` `wait` `stopAndError` `noOp`；子流程 `executeWorkflow` `executeWorkflowTrigger` |
 | **参数化 SQL** | `$1/$2` 占位符 + `options.queryReplacement` 绑定；支持批量、事务批处理；只接受静态 SQL 正文 |
 | **表达式引擎** | 自研文法：算术、比较、三元、`??`、可选链 `?.`、下标、展开 `[...a, x]` / `{...a, k}`、箭头函数与集合方法（含 `slice` `concat` `sort` `reverse` `flat`）、`$if()`（惰性）、`$jmespath()`（JMESPath 子集，18 个函数）、`$now`（含 `setZone` / `zone` / `toFormat(pattern, zone)`）/ `$today` / `$items()` / `$env`、方法白名单、跨节点 `$node["X"]`、模板插值；`=` 前缀是表达式、`{{ }}` 可省略（`=$json.name` 与 `={{ $json.name }}` 等价，n8n 同语义）；缺失字段直接报错（带路径），不再静默写 NULL。不是 JS 运行时，语法的边界写在[表达式语言](docs/expressions.md)里，前端准入即校验（400 带精确原因），不等到运行时才炸 |
 | **节点级错误策略** | `onError`（停止 / 继续常规输出 / 继续错误输出）、`continueOnFail`、`retryOnFail` + `maxTries` + `waitBetweenTries`，端口语义与 n8n 一致 |
@@ -157,7 +157,8 @@ curl --noproxy '*' -fsS -H "X-N8N-API-KEY: $key" "$api/executions/$job?includeDa
 | 触发 | `manualTrigger` / `webhook` / `scheduleTrigger` | 手动、HTTP 回调、Cron 表达式；Webhook 用独立密钥 `X-RustFlow-Webhook-Key`，只对已发布版本生效 |
 | 数据 | `postgres` / `mySql` | `executeQuery` 为主，参数化绑定、批量、多语句事务 |
 | 处理 | `set` / `code` | 字段赋值与改写；Code 支持 QuickJS / Python / Rhai 三种语言 |
-| 控制流 | `if` / `noOp` | 条件分流（真/假端口）、占位节点 |
+| 转换 | `filter` / `sort` / `aggregate` / `limit` / `removeDuplicates` / `splitOut` | n8n Transform 六件套：条件过滤（与 `if` 同一套 v2 条件文法）、多字段排序、聚合、限量、去重（全量/连续）、按数组或对象键值拆分；参数形状与 n8n 导出一致 |
+| 控制流 | `if` / `switch` / `merge` / `wait` / `stopAndError` / `noOp` | 条件分流（真/假端口）、多路分支（规则数即端口数，支持 fallback）、多输入合并（append / chooseBranch / combineByFields / combineByPosition / combineAll，等齐所有输入再执行）、阻塞等待（上限 30 秒）、按指定错误信息终止、占位节点 |
 | 子流程 | `executeWorkflow` / `executeWorkflowTrigger` | 内联调用子流程，或作为子流程入口接收父输入 |
 | 出站 | `httpRequest` | 需要配置 `RUSTFLOW_HTTP_ORIGINS` 白名单；URL 可静态或 `=https://api/jobs/{{ $json.id }}`；支持查询参数、自定义头、Basic / Header / Query 三种凭据、json / raw / form 请求体、`neverError`、text 响应，以及 `responseContainsNextURL` 分页（`$response` + `nextURL`，单 item 最多 20 页，每跳 origin 单独校验） |
 
@@ -174,7 +175,7 @@ curl --noproxy '*' -fsS -H "X-N8N-API-KEY: $key" "$api/executions/$job?includeDa
 | 表达式 | 自研子集：`$now`（含时区）/ `$today` / `$items()` / `$env`（白名单）/ `$if()` / `$jmespath()`（子集，无 `&expr`）/ 箭头函数与 `map` `filter` `find` `some` `every` `reduce` `slice` `concat` `sort` `reverse` `flat` / 数组与对象展开；HTTP URL 与分页 `nextURL` 可插值；**缺失字段报错而不是绑 NULL**，显式 `null` 仍为 NULL，`??` / `?.` 兜底 |
 | HTTP 节点 | 参数面按 n8n v4.2 实现常用子集；`paginationMode=updateAParameterInEachRequest` 与 `receiveSpecificStatusCodes` 未实现，保存时显式报错 |
 | 队列协议 | 自有实现（Redis Streams + 自定义任务协议），**不能**与 n8n 的 Bull 队列或官方 Runner 混跑 |
-| 未覆盖 | n8n 私有编辑器 API、用户与项目级权限、`AI Agent` / `Loop` / `Merge` 等进阶节点 |
+| 未覆盖 | n8n 私有编辑器 API、用户与项目级权限、`AI Agent` / `splitInBatches`（分批循环）/ `errorTrigger`（执行失败触发器）等进阶节点；`wait` 只做阻塞 ≤ 30 秒，更长的等待需要调度器唤醒 |
 | 交付语义 | 至少一次：业务库提交与队列确认分开，写入请自带唯一业务键；一个节点的事务不回滚别人已提交的写入 |
 
 ## 代码地图

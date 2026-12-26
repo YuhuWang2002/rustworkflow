@@ -125,8 +125,16 @@ pub(super) async fn execute(
     }
     let mut result = json!({"runData": {}});
     let mut runs = serde_json::Map::new();
+    let nodes = &plan.nodes;
+    let no_rows: Vec<Value> = Vec::new();
     // Store only references to completed runs on the work list, even on wide fan-out.
-    let mut pending = VecDeque::from([(first, None::<(&str, usize, usize)>)]);
+    // Arrivals carry (upstream name, run, output port, input port).
+    let mut pending = VecDeque::from([(first, None::<(&str, usize, usize, usize)>)]);
+    // Join-style nodes buffer every arrival until all declared inputs delivered.
+    let mut joins: HashMap<usize, (Vec<Value>, Vec<usize>)> = HashMap::new();
+    // Hoisted so the join input borrow survives to the end of the loop body.
+    #[allow(unused_assignments)]
+    let mut join_input: Vec<Value> = Vec::new();
     let mut remaining = 16 * 1024 * 1024_usize;
     let mut remaining_rows = 100_000_usize;
     let mut index = 0;
@@ -136,18 +144,45 @@ pub(super) async fn execute(
         let node = &plan.nodes[id];
         let (mut input, source): (Vec<&Value>, Value) = match previous {
             None => (items.iter().collect(), json!([])),
-            Some((name, run, port)) => {
+            Some((name, run, port, in_port)) => {
                 let rows = &runs[name][run]["data"]["main"][port];
-                let input = rows
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|row| &row["json"])
-                    .collect();
-                (
-                    input,
-                    json!([{"previousNode":name, "previousNodeOutput":port, "previousNodeRun":run}]),
-                )
+                let rows = rows.as_array().unwrap_or(&no_rows);
+                if node.join.is_some() {
+                    // Join nodes collect every arrival tagged with its input
+                    // port and only run once all declared inputs delivered.
+                    let expected = node.join.as_deref().unwrap_or(&[]);
+                    let (mut buffer, mut received) = joins
+                        .remove(&id)
+                        .unwrap_or_else(|| (Vec::new(), vec![0; expected.len()]));
+                    for row in rows {
+                        if buffer.len() >= 100_000 {
+                            return Err("merge input exceeds 100000 items".into());
+                        }
+                        let mut tagged = row.clone();
+                        tagged["inputPort"] = json!(in_port);
+                        buffer.push(tagged);
+                    }
+                    received[in_port] += 1;
+                    if !expected
+                        .iter()
+                        .zip(&received)
+                        .all(|(want, got)| got >= want)
+                    {
+                        joins.insert(id, (buffer, received));
+                        continue;
+                    }
+                    join_input = buffer;
+                    (
+                        join_input.iter().collect(),
+                        json!([{"previousNode":name, "previousNodeOutput":port, "previousNodeRun":run}]),
+                    )
+                } else {
+                    let input = rows.iter().map(|row| &row["json"]).collect();
+                    (
+                        input,
+                        json!([{"previousNode":name, "previousNodeOutput":port, "previousNodeRun":run}]),
+                    )
+                }
             }
         };
         if node.execute_once {
@@ -157,7 +192,7 @@ pub(super) async fn execute(
         let local = Context {
             lineage: Some(lineage::Lineage {
                 runs: &runs,
-                prev: previous,
+                prev: previous.map(|(name, run, port, _in)| (name, run, port)),
                 run: runs
                     .get(node.name)
                     .and_then(Value::as_array)
@@ -180,9 +215,9 @@ pub(super) async fn execute(
             match attempt {
                 Ok(mut rows) => {
                     if node.disabled {
-                        rows.resize_with(node.spec.outputs.len(), Vec::new);
+                        rows.resize_with(node.out_count, Vec::new);
                     }
-                    if rows.len() != node.spec.outputs.len() {
+                    if rows.len() != node.out_count {
                         // Structural, not transient: retrying cannot fix it.
                         failure = Some("node returned invalid output count".into());
                         break;
@@ -269,13 +304,21 @@ pub(super) async fn execute(
         let downstream = node
             .next
             .iter()
-            .zip(&rows)
             .enumerate()
-            .filter(|(_, (_, items))| !items.is_empty())
-            .flat_map(|(port, (targets, _))| {
+            .zip(&node.next_in)
+            .zip(&rows)
+            .flat_map(|(((port, targets), in_ports), items)| {
+                let has_rows = !items.is_empty();
                 targets
                     .iter()
-                    .map(move |&next| (next, Some((node.name, run, port))))
+                    .zip(in_ports.iter())
+                    .filter_map(move |(&next, &in_port)| {
+                        // Join nodes must hear every arrival, even empty ones.
+                        if !has_rows && nodes[next].join.is_none() {
+                            return None;
+                        }
+                        Some((next, Some((node.name, run, port, in_port))))
+                    })
             });
         if plan.v1 {
             for task in downstream.rev() {

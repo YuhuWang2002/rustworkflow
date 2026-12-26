@@ -148,7 +148,8 @@ demo() {
 }
 case "$cmd" in
   up)
-    if [[ ! -x $bin ]] || [[ $("$bin" --version) != "rustflow 0.7.1" ]]; then cargo build --release --locked; fi
+    want="rustflow $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+    if [[ ! -x $bin ]] || [[ $("$bin" --version) != "$want" ]]; then cargo build --release --locked; fi
     start_db
     start_redis
     start_role master master --bind "127.0.0.1:$HTTP_PORT"

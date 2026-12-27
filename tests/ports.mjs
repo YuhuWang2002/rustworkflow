@@ -109,7 +109,63 @@ try {
   await openWorkflow();
   assert.equal(await page.locator('.edge').count(),7);
 
-  console.log('动态端口：3 输出 Switch、2 输入 Merge、拖拽接第 2 个输入端口、同一输出接两个输入端口、保存重开、执行均通过');
+  // 删连线：两条边只差"目标输入端口"，点哪条就只能删哪条。
+  // 连线标识必须是 (源, 输出端口, 目标, 输入端口) 四元组，按目标节点过滤会一次删两条。
+  const leftToMerge = page.locator('.edge[aria-label="移除连接 Left → Merge"]');
+  assert.equal(await leftToMerge.count(),2);
+  // 两条线从同一起点出发、只差目标端口，靠得近的地方点下去会命中另一条。
+  // 沿路径扫一遍，取第一个"命中的确实是这条边"的点，再点。
+  const clickEdge = async (locator, expected, edgesLeft) => {
+    const at = await locator.locator('.wire-hit').evaluate((p,want)=>{
+      const total = p.getTotalLength();
+      for (let f = 0.5; f <= 0.97; f += 0.02) {
+        const pt = p.getPointAtLength(total*f).matrixTransform(p.getScreenCTM());
+        const hit = document.elementFromPoint(pt.x,pt.y)?.closest('.edge');
+        if (hit?.getAttribute('data-edge') === want) return {x:pt.x,y:pt.y};
+      }
+      return null;
+    }, expected);
+    assert.ok(at, '找不到只命中 '+expected+' 的点击位置');
+    await page.mouse.click(at.x,at.y);
+    await page.locator('dialog button[type=submit]').click();
+    await page.locator('dialog').waitFor({state:'hidden'});
+    // 删除后的重绘是异步的；不等它落定就点保存会存到删除前的状态。
+    await page.waitForFunction(n=>document.querySelectorAll('.edge').length===n,edgesLeft);
+  };
+  const intoSecond = page.locator('.edge[aria-label="移除连接 Left → Merge"][data-in-port="1"]');
+  assert.equal(await intoSecond.count(),1);
+  await clickEdge(intoSecond, await intoSecond.getAttribute('data-edge'), 6);
+  assert.equal(await page.locator('.edge').count(),6);
+  await page.locator('[data-action=save]').click();
+  await page.getByText('已保存草稿',{exact:true}).first().waitFor();
+  const afterUnlink = await api('workflows/'+created.id);
+  const leftPorts = (afterUnlink.connections.Left?.main?.[0]??[])
+    .filter(e=>e?.node==='Merge').map(e=>Number(e.index??0));
+  assert.deepEqual(leftPorts,[0]);
+  await openWorkflow();
+  assert.equal(await page.locator('.edge').count(),6);
+
+  // 反方向再来一次：把输入端口 1 重新接上，然后删**输入 0** 的那条，剩下的必须是端口 1。
+  const out3 = await node('Left').locator('.pin.out').first().boundingBox();
+  const pin1 = await node('Merge').locator('.pin.in').nth(1).boundingBox();
+  await page.mouse.move(out3.x+out3.width/2, out3.y+out3.height/2);
+  await page.mouse.down();
+  await page.mouse.move(pin1.x+pin1.width/2, pin1.y+pin1.height/2, {steps:8});
+  await page.mouse.up();
+  assert.equal(await page.locator('.edge').count(),7);
+  await page.locator('[data-action=save]').click();
+  await page.getByText('已保存草稿',{exact:true}).first().waitFor();
+  const intoFirst = page.locator('.edge[aria-label="移除连接 Left → Merge"][data-in-port="0"]');
+  assert.equal(await intoFirst.count(),1);
+  await clickEdge(intoFirst, await intoFirst.getAttribute('data-edge'), 6);
+  await page.locator('[data-action=save]').click();
+  await page.getByText('已保存草稿',{exact:true}).first().waitFor();
+  const afterSecondUnlink = await api('workflows/'+created.id);
+  const leftPorts2 = (afterSecondUnlink.connections.Left?.main?.[0]??[])
+    .filter(e=>e?.node==='Merge').map(e=>Number(e.index??0));
+  assert.deepEqual(leftPorts2,[1]);
+
+  console.log('动态端口：3 输出 Switch、2 输入 Merge、拖拽接第 2 个输入端口、同一输出接两个输入端口、按端口分别删 0/1 两条连线、保存重开、执行均通过');
 } catch (e) {
   console.log(errors,(await page.locator('body').innerText()).slice(-800));
   throw e;

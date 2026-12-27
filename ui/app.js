@@ -434,8 +434,15 @@ function drawEdges() {
       const angle = Math.atan2(end[1]-start[1],dx-Math.max(42,dx/2))*180/Math.PI;
       const arrow = dx <= 0 ? '' :
         `<path class="arrow" transform="translate(${(start[0]+end[0])/2} ${(start[1]+end[1])/2}) rotate(${angle})" d="M-3,-5l6 5-6 5"/>`;
-      const hint = esc('移除连接 '+n.name+' → '+e.node);
-      return `<g class="edge" role="button" tabindex="0" aria-label="${hint}" data-action="unlink" data-edge="${i} ${j} ${port}">
+      const inPort = Number(e.index ?? 0);
+      const many = portCount(graph[j],'inputs') > 1;
+      const label = esc('移除连接 '+n.name+' → '+e.node);
+      const hint = esc(`移除连接 ${n.name} → ${e.node}${many?`（输入 ${inPort+1}）`:''}`);
+      // 一条边由 (源节点, 输出端口, 目标节点, 输入端口) 唯一确定；四个都要带上，
+      // 否则同一输出接到同一 Merge 的两个输入端口时，删一条会把两条都删掉。
+      // aria-label 保持不带端口号的旧文案，免得已有测试/脚本按它定位时失效；
+      // 端口号放在 title 与 data-in-port 上。
+      return `<g class="edge" role="button" tabindex="0" aria-label="${label}" title="${hint}" data-action="unlink" data-edge="${i} ${j} ${port} ${inPort}" data-in-port="${inPort}">
         <title>${hint}</title><path class="wire-hit" d="${d}"/><path class="wire" d="${d}"/>${arrow}
       </g>`;
     }));
@@ -1336,10 +1343,12 @@ const actions = {
   'add-row': ({path})=>changeRows(path),
   'remove-row': ({path,row})=>changeRows(path,row),
   unlink: ({edge})=>{
-    const [a,b,port]=edge.split(' ').map(Number);
+    const [a,b,port,inPort]=edge.split(' ').map(Number);
     const source=wf.nodes[a].name,target=wf.nodes[b].name;
-    confirmAction('移除连接',source+' → '+target,'移除',()=>{
-      setEdges(source,outputs(source)[port].filter(e=>e.node !== target),port);
+    const many=portCount(wf.nodes[b],'inputs')>1;
+    confirmAction('移除连接',source+' → '+target+(many?`（输入 ${inPort+1}）`:''),'移除',()=>{
+      setEdges(source,outputs(source)[port]
+        .filter(e=>!(e.node === target && Number(e.index ?? 0) === inPort)),port);
       markDirty();
       drawEdges();
     });

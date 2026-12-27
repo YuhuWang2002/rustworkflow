@@ -8,12 +8,12 @@
 
 | | |
 |---|---|
-| 版本 | **0.8.1** |
+| 版本 | **0.8.2**（[0.8.2 修复记录](docs/fixes-0.8.2.md)） |
 | 运行时 | Rust（`rust-toolchain.toml` 固定）+ tokio 多线程 |
 | 存储 | PostgreSQL 16（元数据）、Redis 7（Streams 队列） |
 | 对外接口 | 25 条 REST 路径 / 32 个操作，OpenAPI 3.0 契约 |
 | 节点 | 22 种：触发器、数据库、数据处理、转换、控制流、子流程 |
-| 门禁 | rustfmt + clippy `-D warnings` + 87 项 Rust 测试 + 27 项集群黑盒测试 |
+| 门禁 | rustfmt + clippy `-D warnings` + 101 项 Rust 测试（含真库 105 项）+ 27 项集群黑盒测试 |
 
 ![在画布中为订单配置两个条件分支](ui/editor.png)
 

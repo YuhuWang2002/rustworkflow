@@ -189,8 +189,17 @@ impl<'a> Plan<'a> {
                             allowed.saturating_sub(1)
                         ));
                     }
-                    if nodes[from].next[port].contains(&to) {
-                        return Err(format!("duplicate connection: {source} -> {target}"));
+                    // 连线的身份是 (源, 输出端口, 目标, 输入端口)。同一个输出接
+                    // 到同一个 Merge 的两个输入端口是合法拓扑（n8n 也允许），只有
+                    // 完全重复的连线才拒绝。
+                    if nodes[from].next[port]
+                        .iter()
+                        .zip(&nodes[from].next_in[port])
+                        .any(|(&t, &p)| t == to && p == in_port)
+                    {
+                        return Err(format!(
+                            "duplicate connection: {source} -> {target} input {in_port}"
+                        ));
                     }
                     nodes[from].next[port].push(to);
                     nodes[from].next_in[port].push(in_port);

@@ -2069,3 +2069,173 @@ async fn wait_accepts_expression_amounts() {
         "表达式 amount 没有被求值"
     );
 }
+
+/// 同一个输入端口收到两批数据（A 走 Left、B 走 Right，两路都接 Merge 输入 0），
+/// 合流后每一行必须追溯到它自己那条源记录。0.8.1 只记「端口的最后一次来源」，
+/// 于是 B 的批次把 A 的批次覆盖掉，A 被误认为 B——写库就是写错行。
+#[tokio::test]
+async fn merge_traces_rows_when_one_input_port_receives_several_batches() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Route","type":"n8n-nodes-base.if","parameters":{"conditions":number_rule("={{ $json.v }}","equals",1.)}},
+            {"name":"Left","type":"n8n-nodes-base.noOp"},
+            {"name":"Right","type":"n8n-nodes-base.noOp"},
+            {"name":"Merge","type":"n8n-nodes-base.merge","parameters":{"mode":"append","numberInputs":2}},
+            {"name":"After","type":"n8n-nodes-base.set","parameters":{
+                "assignments":{"assignments":[{"id":"q","name":"seen","type":"string",
+                    "value":"={{ $('Start').item.json.id }}"}]},
+                "includeOtherFields":true}}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"Route","type":"main","index":0},{"node":"Merge","type":"main","index":1}]]},
+            "Route":{"main":[[{"node":"Left","type":"main","index":0}],[{"node":"Right","type":"main","index":0}]]},
+            "Left":{"main":[[{"node":"Merge","type":"main","index":0}]]},
+            "Right":{"main":[[{"node":"Merge","type":"main","index":0}]]},
+            "Merge":{"main":[[{"node":"After","type":"main","index":0}]]}
+        }),
+    );
+    for order in ["v0", "v1"] {
+        let mut flow = flow.clone();
+        flow["settings"] = json!({"executionOrder":order});
+        let rows = node_rows(
+            &flow,
+            "After",
+            &[json!({"v":1,"id":"A"}), json!({"v":2,"id":"B"})],
+        )
+        .await;
+        let seen: Vec<&str> = rows
+            .iter()
+            .map(|r| r["json"]["seen"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(seen, vec!["A", "B", "A", "B"], "order {order}");
+    }
+}
+
+/// 同一个上游跑两次喂给中间节点、再合流：每一行仍然回到各自那次运行的行。
+#[tokio::test]
+async fn merge_traces_rows_through_a_node_that_ran_twice() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Route","type":"n8n-nodes-base.if","parameters":{"conditions":number_rule("={{ $json.v }}","equals",1.)}},
+            {"name":"Left","type":"n8n-nodes-base.noOp"},
+            {"name":"Right","type":"n8n-nodes-base.noOp"},
+            {"name":"Pass","type":"n8n-nodes-base.noOp"},
+            {"name":"Merge","type":"n8n-nodes-base.merge","parameters":{"mode":"append","numberInputs":2}},
+            {"name":"First","type":"n8n-nodes-base.limit","parameters":{"maxItems":1}},
+            {"name":"After","type":"n8n-nodes-base.set","parameters":{
+                "assignments":{"assignments":[{"id":"q","name":"seen","type":"string",
+                    "value":"={{ $('Start').item.json.id }}"}]},
+                "includeOtherFields":true}}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"Route","type":"main","index":0},{"node":"Merge","type":"main","index":1}]]},
+            "Route":{"main":[[{"node":"Left","type":"main","index":0}],[{"node":"Right","type":"main","index":0}]]},
+            "Left":{"main":[[{"node":"Pass","type":"main","index":0}]]},
+            "Right":{"main":[[{"node":"Pass","type":"main","index":0}]]},
+            "Pass":{"main":[[{"node":"Merge","type":"main","index":0}]]},
+            "Merge":{"main":[[{"node":"First","type":"main","index":0}]]},
+            "First":{"main":[[{"node":"After","type":"main","index":0}]]}
+        }),
+    );
+    for order in ["v0", "v1"] {
+        let mut flow = flow.clone();
+        flow["settings"] = json!({"executionOrder":order});
+        let rows = node_rows(
+            &flow,
+            "After",
+            &[json!({"v":1,"id":"A"}), json!({"v":2,"id":"B"})],
+        )
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["json"]["seen"], "A", "order {order}");
+    }
+}
+
+/// 只连 Merge 的输入 1：空着的端口 0 不能把端口 1 的来源挤到下标 0 上。
+#[tokio::test]
+async fn merge_with_only_the_second_input_connected_keeps_the_port_index() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Merge","type":"n8n-nodes-base.merge","parameters":{"mode":"append","numberInputs":2}},
+            {"name":"After","type":"n8n-nodes-base.set","parameters":{
+                "assignments":{"assignments":[{"id":"q","name":"seen","type":"string",
+                    "value":"={{ $('Start').item.json.id }}"}]},
+                "includeOtherFields":true}}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"Merge","type":"main","index":1}]]},
+            "Merge":{"main":[[{"node":"After","type":"main","index":0}]]}
+        }),
+    );
+    let rows = node_rows(&flow, "After", &[json!({"id":"A"})]).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["json"]["seen"], "A");
+}
+
+/// Aggregate 把 N 行收成 1 行：n8n 会把 N 个来源都写进 pairedItem，引用源节点
+/// 就变成多解，必须报歧义，而不是安静地拿第一行。
+#[tokio::test]
+async fn aggregate_reports_ambiguous_source_instead_of_the_first_row() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Agg","type":"n8n-nodes-base.aggregate","parameters":{
+                "aggregate":"aggregateAllItemData","destinationFieldName":"data"}},
+            {"name":"After","type":"n8n-nodes-base.set","parameters":{
+                "assignments":{"assignments":[{"id":"q","name":"seen","type":"string",
+                    "value":"={{ $('Start').item.json.id }}"}]},
+                "includeOtherFields":true}}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"Agg","type":"main","index":0}]]},
+            "Agg":{"main":[[{"node":"After","type":"main","index":0}]]}
+        }),
+    );
+    let result = run(
+        &flow,
+        "Start",
+        &[json!({"id":"A"}), json!({"id":"B"})],
+        &HashMap::new(),
+        "1",
+    )
+    .await;
+    let message = result["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("ambiguous"), "{message}");
+    assert!(message.contains("Start"), "{message}");
+}
+
+/// 同一个输出连到同一个 Merge 的两个输入端口是合法的；完全重复的连线仍然拒绝。
+#[test]
+fn same_output_may_feed_two_input_ports_of_one_merge() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Merge","type":"n8n-nodes-base.merge","parameters":{"mode":"append","numberInputs":2}}
+        ]),
+        json!({
+            "Start":{"main":[[
+                {"node":"Merge","type":"main","index":0},
+                {"node":"Merge","type":"main","index":1}
+            ]]}
+        }),
+    );
+    assert!(crate::engine::validate(&flow).is_ok());
+
+    let duplicate = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Merge","type":"n8n-nodes-base.merge","parameters":{"mode":"append","numberInputs":2}}
+        ]),
+        json!({
+            "Start":{"main":[[
+                {"node":"Merge","type":"main","index":0},
+                {"node":"Merge","type":"main","index":0}
+            ]]}
+        }),
+    );
+    let error = crate::engine::validate(&duplicate).unwrap_err();
+    assert!(error.contains("duplicate connection"), "{error}");
+}

@@ -87,7 +87,29 @@ try {
   await page.locator('dialog button[type=submit]').click();
   await page.locator('#execution-view .success').waitFor();
   assert.deepEqual(errors,[]);
-  console.log('动态端口：3 输出 Switch、2 输入 Merge、拖拽接第 2 个输入端口、保存重开、执行均通过');
+
+  // 同一个输出接到同一个 Merge 的**两个**输入端口：画布要能画、保存要能存、
+  // 重开要还在。连线的身份是 (源, 输出端口, 目标, 输入端口)，不能只看目标节点，
+  // 否则第二条线会被当成 duplicate connection 丢掉。
+  await page.locator('[data-action=close]').click();
+  await openWorkflow();
+  const out2 = await node('Left').locator('.pin.out').first().boundingBox();
+  const other = await node('Merge').locator('.pin.in').nth(1).boundingBox();
+  await page.mouse.move(out2.x+out2.width/2, out2.y+out2.height/2);
+  await page.mouse.down();
+  await page.mouse.move(other.x+other.width/2, other.y+other.height/2, {steps:8});
+  await page.mouse.up();
+  assert.equal(await page.locator('.edge').count(),7);
+  await page.locator('[data-action=save]').click();
+  await page.getByText('已保存草稿',{exact:true}).first().waitFor();
+  const both = await api('workflows/'+created.id);
+  const fromLeft = both.connections.Left.main[0]
+    .filter(e=>e?.node==='Merge').map(e=>Number(e.index??0)).sort();
+  assert.deepEqual(fromLeft,[0,1]);
+  await openWorkflow();
+  assert.equal(await page.locator('.edge').count(),7);
+
+  console.log('动态端口：3 输出 Switch、2 输入 Merge、拖拽接第 2 个输入端口、同一输出接两个输入端口、保存重开、执行均通过');
 } catch (e) {
   console.log(errors,(await page.locator('body').innerText()).slice(-800));
   throw e;

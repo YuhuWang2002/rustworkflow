@@ -276,8 +276,21 @@ impl Node for Aggregate {
                     item.insert(out.clone(), Value::Array(values));
                 }
             }
+            // n8n 的 Aggregate 把**每一个**参与汇总的输入项都写进 pairedItem
+            // （`Aggregate.node.ts` 两个分支都是 `Array.from({length}, …)`）。
+            // 汇总后一行代表多行，若只写 item 0，下游 `$('X').item` 会安静地拿到
+            // 第一行——正是「数据库写错记录」的入口。写全量后，引用哪个源就交给
+            // 溯源判定：唯一就解析，多解就报歧义错误。
+            let paired: Vec<Value> = (0..input.len()).map(|i| json!({"item":i})).collect();
+            let paired_item = match paired.len() {
+                1 => paired
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| json!({"item":0})),
+                _ => Value::Array(paired),
+            };
             Ok(vec![vec![
-                json!({"json":Value::Object(item),"pairedItem":{"item":0}}),
+                json!({"json":Value::Object(item),"pairedItem":paired_item}),
             ]])
         })
     }

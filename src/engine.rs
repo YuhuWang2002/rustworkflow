@@ -27,7 +27,13 @@ pub type Credentials = HashMap<(&'static str, String, bool), Value>;
 
 /// 一个 join 节点攒的输入：带 `inputPort` 标记的行、每个输入端口已到达的批次数、
 /// 每个输入端口的 `source` 记录（供 `$('上游节点').item` 顺着 `pairedItem.input` 追溯）。
-type JoinBuffer = (Vec<Value>, Vec<usize>, Vec<Option<Value>>);
+/// A join node's accumulated input: the tagged rows in arrival order, how many
+/// times each input port has been delivered, and — per port — the provenance of
+/// **each individual row**. A port can receive several batches from different
+/// nodes or the same node run twice; keeping only "the last source of the port"
+/// is what made a merged row resolve to a different record than the one it came
+/// from (see `docs/fixes-0.8.2.md`).
+type JoinBuffer = (Vec<Value>, Vec<usize>, Vec<Vec<Value>>);
 
 /// How deep a workflow may call other workflows. n8n has no limit because the
 /// recursion would be a queue round trip; ours runs inline, so the depth is the
@@ -186,9 +192,10 @@ pub(super) async fn execute(
                             (
                                 Vec::new(),
                                 vec![0; expected.len()],
-                                vec![None; expected.len()],
+                                vec![Vec::new(); expected.len()],
                             )
                         });
+                    let first_row = buffer.len();
                     for row in rows {
                         if buffer.len() >= 100_000 {
                             return Err("merge input exceeds 100000 items".into());
@@ -197,11 +204,16 @@ pub(super) async fn execute(
                         tagged["inputPort"] = json!(in_port);
                         buffer.push(tagged);
                     }
-                    // 同一个端口可能到达多次（循环/多批），保留最后一次的来源
+                    // 每一行单独记来源：同一个端口可能来好几批（多个上游、或同一
+                    // 上游跑多次），只记「最后一次」会让合流后的配对指向别人的记录。
+                    // `item` 是这一行在**上游那个输出端口里**的下标，溯源时直接用它。
                     if let Some(slot) = sources.get_mut(in_port) {
-                        *slot = Some(json!({
-                            "previousNode":name, "previousNodeOutput":port, "previousNodeRun":run
-                        }));
+                        for offset in 0..buffer.len() - first_row {
+                            slot.push(json!({
+                                "previousNode": name, "previousNodeRun": run,
+                                "previousNodeOutput": port, "item": offset
+                            }));
+                        }
                     }
                     received[in_port] += 1;
                     if !expected
@@ -213,7 +225,22 @@ pub(super) async fn execute(
                         continue;
                     }
                     join_input = buffer;
-                    join_source = Value::Array(sources.into_iter().flatten().collect());
+                    // 空端口保留 null 槽位：`pairedItem.input` 是端口号，压缩数组
+                    // 会让输入 1 的来源跑到下标 0 上（`source[1] is missing`）。
+                    join_source = Value::Array(
+                        sources
+                            .iter()
+                            .map(|rows| match rows.first() {
+                                Some(first) => json!({
+                                    "previousNode": first["previousNode"],
+                                    "previousNodeRun": first["previousNodeRun"],
+                                    "previousNodeOutput": first["previousNodeOutput"],
+                                    "rows": rows
+                                }),
+                                None => Value::Null,
+                            })
+                            .collect(),
+                    );
                     (
                         join_input.iter().collect(),
                         std::mem::take(&mut join_source),

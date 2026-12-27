@@ -50,7 +50,8 @@ impl<'a> Context<'a> {
         let targets = trace_targets(lineage.runs, start, name)?;
         if targets.len() > 1 {
             return Err(format!(
-                "ambiguous lineage for {name}: {} possible items",
+                "ambiguous lineage for {name}: {} possible items（这一行合并了多条记录，\
+                 `$('{name}').item` 指向不唯一；改用 `$('{name}').all()` 或先按记录拆开）",
                 targets.len()
             ));
         }
@@ -235,24 +236,45 @@ fn paired_parents(row: &Value) -> Result<Vec<PairedParent>, String> {
     }
 }
 
-fn source_for(task: &Value, input: Option<usize>) -> Result<&Value, String> {
+/// Resolve one `pairedItem` entry to the concrete predecessor record.
+///
+/// `pairedItem.item` normally indexes the predecessor's output, so the port's
+/// `source` entry is enough. A join node is different: one input port can carry
+/// rows from several batches, so the engine records a `rows` list of per-row
+/// provenance — then `item` indexes that list and the row names its own origin
+/// and its index inside that origin's output.
+fn source_for(task: &Value, input: Option<usize>, item: usize) -> Result<(&Value, usize), String> {
     let source = task
         .get("source")
         .ok_or_else(|| "source is missing".to_string())?;
 
-    if let Some(sources) = source.as_array() {
-        let selected = match input {
-            Some(input) => sources.get(input),
-            None => sources.first(),
-        };
-
-        selected
+    let entry = if let Some(sources) = source.as_array() {
+        let port = input.unwrap_or(0);
+        sources
+            .get(port)
             .filter(|value| !value.is_null())
-            .ok_or_else(|| format!("source[{}] is missing", input.unwrap_or(0)))
+            .ok_or_else(|| format!("source[{port}] is missing"))?
     } else if source.is_object() {
-        Ok(source)
+        source
     } else {
-        Err("source must be an object or array".to_string())
+        return Err("source must be an object or array".to_string());
+    };
+
+    match entry.get("rows").and_then(Value::as_array) {
+        Some(rows) => {
+            let row = rows.get(item).ok_or_else(|| {
+                format!(
+                    "source[{port}] has no record for item {item}",
+                    port = input.unwrap_or(0)
+                )
+            })?;
+            let at = match row.get("item") {
+                Some(value) => index_value(Some(value), "source.rows[].item")?,
+                None => item,
+            };
+            Ok((row, at))
+        }
+        None => Ok((entry, item)),
     }
 }
 
@@ -291,7 +313,7 @@ fn trace_targets<'a>(
                 Err(e) => return Err(e),
             }
         } {
-            let source = source_for(task, parent.input)?;
+            let (source, item) = source_for(task, parent.input, parent.item)?;
             let node = source
                 .get("previousNode")
                 .and_then(Value::as_str)
@@ -304,7 +326,7 @@ fn trace_targets<'a>(
                     source.get("previousNodeOutput"),
                     "source.previousNodeOutput",
                 )?,
-                item: parent.item,
+                item,
             };
 
             if !visited.contains(&next) {

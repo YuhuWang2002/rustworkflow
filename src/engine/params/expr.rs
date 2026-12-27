@@ -93,6 +93,28 @@ impl Expr {
         self.eval_with(ctx, input, index, &[])
     }
 
+    /// Same as [`Expr::eval`] but a missing value binds as `null` instead of
+    /// failing. SQL parameters use this: n8n hands `undefined` to the driver,
+    /// which sends NULL, and `alwaysOutputData` placeholders are ordinary `{}`
+    /// items whose fields are legitimately absent.
+    pub(super) fn eval_lenient(
+        &self,
+        ctx: &Context<'_>,
+        input: &[&Value],
+        index: usize,
+    ) -> Result<Value, String> {
+        let mut evaluator = Evaluator::new(ctx, input, index);
+        let value = match evaluator.eval(&self.root)? {
+            Val::Undef(_) => Value::Null,
+            value => value.into_json()?,
+        };
+        let encoded = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+        if encoded.len() > MAX_RESULT_BYTES {
+            return Err("expression result is too large".into());
+        }
+        Ok(value)
+    }
+
     /// Same as [`Expr::eval`] with node-supplied variables layered on top of the
     /// workflow surface. `$response` is the only name in use today.
     pub(super) fn eval_with(
@@ -918,7 +940,10 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
                         out.extend(extra);
                         continue;
                     }
-                    let v = self.value(item)?;
+                    let v = match self.literal(item)? {
+                        Some(v) => v,
+                        None => Value::Null,
+                    };
                     remaining = remaining
                         .checked_sub(v.to_string().len())
                         .ok_or("expression array too large")?;
@@ -943,7 +968,10 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
                         }
                         continue;
                     }
-                    let v = self.value(value)?;
+                    let Some(v) = self.literal(value)? else {
+                        // `{a: undefined}` 在 JS 里没有 a 这个键
+                        continue;
+                    };
                     remaining = remaining
                         .checked_sub(v.to_string().len())
                         .ok_or("expression object too large")?;
@@ -1020,6 +1048,16 @@ impl<'a, 'b, 'c: 'a> Evaluator<'a, 'b, 'c> {
 
     fn value(&mut self, node: &Node) -> Result<Value, String> {
         self.eval(node)?.into_json()
+    }
+
+    /// 字面量内部取值的 JS 语义：数组里的 `undefined` 变成 `null`，对象里的
+    /// `undefined` 整个键丢掉（`JSON.stringify([undefined])` 也是这个结果）。
+    /// 一个参数**整体**就是未定义值时仍然报错，拼写错误不会被悄悄吞掉。
+    fn literal(&mut self, node: &Node) -> Result<Option<Value>, String> {
+        match self.eval(node)? {
+            Val::Undef(_) => Ok(None),
+            value => value.into_json().map(Some),
+        }
     }
 
     // 宽松取值的场景（`==`、布尔判断）里，未定义等价于 null，和 JS 的 undefined 行为一致。

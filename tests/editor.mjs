@@ -25,7 +25,8 @@ try {
   await page.fill('input[name=name]','订单金额分流');
   await click('dialog button[type=submit]');
   await click('[data-action=add]');
-  assert.equal(await page.locator('.choice').count(),12);
+  // 节点目录随版本增长，只要求覆盖全部已注册类型，不锁死具体数量。
+  assert.ok(await page.locator('.choice').count() >= 22);
   await shot('catalog');
   await page.fill('#node-search','Set');
   await click('[data-type=set]');

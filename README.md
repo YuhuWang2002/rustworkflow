@@ -8,7 +8,7 @@
 
 | | |
 |---|---|
-| 版本 | **0.8.0** |
+| 版本 | **0.8.1** |
 | 运行时 | Rust（`rust-toolchain.toml` 固定）+ tokio 多线程 |
 | 存储 | PostgreSQL 16（元数据）、Redis 7（Streams 队列） |
 | 对外接口 | 25 条 REST 路径 / 32 个操作，OpenAPI 3.0 契约 |

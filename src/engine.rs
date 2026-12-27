@@ -129,11 +129,11 @@ pub(super) async fn execute(
     }
     let mut result = json!({"runData": {}});
     let mut runs = serde_json::Map::new();
-    let nodes = &plan.nodes;
     let no_rows: Vec<Value> = Vec::new();
     // Store only references to completed runs on the work list, even on wide fan-out.
-    // Arrivals carry (upstream name, run, output port, input port).
-    let mut pending = VecDeque::from([(first, None::<(&str, usize, usize, usize)>)]);
+    // Arrivals carry (upstream name, run, output port, input port) plus the
+    // "this branch ended without rows" flag used for join propagation.
+    let mut pending = VecDeque::from([(first, None::<(&str, usize, usize, usize)>, false)]);
     // Join-style nodes buffer every arrival until all declared inputs delivered.
     // Per input port we keep the arrival count and its `source` entry, because the
     // recorded provenance must name *each* predecessor: `$('node').item` resolves
@@ -148,10 +148,30 @@ pub(super) async fn execute(
     let mut remaining = 16 * 1024 * 1024_usize;
     let mut remaining_rows = 100_000_usize;
     let mut index = 0;
-    while let Some((id, previous)) = pending.pop_front() {
+    // 空分支传播的跳数上限：一路 token 会在每个分叉处复制，必须封顶。
+    let mut empty_hops = 0_usize;
+    while let Some((id, previous, empty)) = pending.pop_front() {
         // Pass-through chains have no I/O but must still yield to lease and timeout checks.
         tokio::task::yield_now().await;
         let node = &plan.nodes[id];
+        if empty && node.join.is_none() {
+            // 这条分支没有数据。n8n 会让下游节点带着空输入各跑一次；我们跳过没有
+            // 意义的执行，但必须把「这一路到此为止」继续传下去——否则合流点永远
+            // 等不到这一路，整个下游会被静默跳过，而执行还报 success。
+            let Some((name, run, port, _)) = previous else {
+                continue;
+            };
+            empty_hops += 1;
+            if empty_hops > 100_000 {
+                return Err("empty branch propagation exceeds 100000 hops".into());
+            }
+            for (out_port, targets) in node.next.iter().enumerate() {
+                for (&next, &in_port) in targets.iter().zip(&node.next_in[out_port]) {
+                    pending.push_back((next, Some((name, run, port, in_port)), true));
+                }
+            }
+            continue;
+        }
         let (mut input, source): (Vec<&Value>, Value) = match previous {
             None => (items.iter().collect(), json!([])),
             Some((name, run, port, in_port)) => {
@@ -334,12 +354,12 @@ pub(super) async fn execute(
                 targets
                     .iter()
                     .zip(in_ports.iter())
-                    .filter_map(move |(&next, &in_port)| {
-                        // Join nodes must hear every arrival, even empty ones.
-                        if !has_rows && nodes[next].join.is_none() {
-                            return None;
-                        }
-                        Some((next, Some((node.name, run, port, in_port))))
+                    .map(move |(&next, &in_port)| {
+                        // Every port of every target is notified. An empty one carries
+                        // the "branch ended" flag: join nodes count it as an arrival,
+                        // anything else passes it further down instead of dropping the
+                        // whole subtree.
+                        (next, Some((node.name, run, port, in_port)), !has_rows)
                     })
             });
         if plan.v1 {
@@ -351,6 +371,24 @@ pub(super) async fn execute(
         }
         task["data"]["main"] = Value::Array(rows.into_iter().map(Value::Array).collect());
         node_runs.push(task);
+    }
+    // 走到这里还没有触发过的合流点，说明它的输入端口没凑齐。以前这种情况直接
+    // 当 success 返回，下游写库节点根本不会执行——必须报出来。
+    if let Some((&id, (_, received, _))) = joins.iter().next() {
+        let waiting = &plan.nodes[id];
+        let expected = waiting.join.as_deref().unwrap_or(&[]);
+        let missing: Vec<String> = expected
+            .iter()
+            .zip(received.iter())
+            .enumerate()
+            .filter(|(_, (want, got))| got < want)
+            .map(|(port, (want, got))| format!("input {port} ({got}/{want} arrivals)"))
+            .collect();
+        return Err(format!(
+            "{} never ran: {} did not deliver every input",
+            waiting.name,
+            missing.join(", ")
+        ));
     }
     result["runData"] = Value::Object(runs);
     Ok(result)

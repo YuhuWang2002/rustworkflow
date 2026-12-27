@@ -113,7 +113,7 @@ impl<'a> Query<'a> {
         } else {
             "Postgres credential not found"
         })?;
-        let params = self.params.bind(ctx, input, self.empty_as_null)?;
+        let params = self.params.bind_lenient(ctx, input, self.empty_as_null)?;
         let batches = if self.mysql {
             crate::mysql::execute(
                 credential,

@@ -768,6 +768,20 @@ async fn missing_fields_fail_loudly_while_explicit_null_binds() {
         bind("={{ $json.absent?.deep ?? null }}").unwrap(),
         [[Value::Null]]
     );
+    // 字面量内部按 JS 语义降级：数组里的 undefined → null，对象里的键整条丢掉。
+    // 这样 n8n 那种 `alwaysOutputData` 产出的空 item 交给参数数组时不会炸。
+    let field = |e: &str| bind_field_expr(&flow, &broker, &input, e);
+    assert_eq!(
+        field("={{ [$json.absent, $json.id] }}").unwrap(),
+        [[json!([null, 7])]]
+    );
+    assert_eq!(
+        field("={{ {a: $json.absent, b: $json.id} }}").unwrap(),
+        [[json!({"b":7})]]
+    );
+    // 参数整体就是未定义值时仍然要报错：拼写错误不能被吞掉。
+    assert!(field("={{ $json.absent }}").is_err());
+    assert!(bind("={{ $json.absent }}").is_err());
 }
 
 #[tokio::test]
@@ -1468,6 +1482,140 @@ async fn switch_routes_items_across_dynamic_ports() {
     assert_eq!(routed[0][0]["pairedItem"]["item"], 0);
     assert_eq!(routed[1][0]["json"], json!({"v":5}));
     assert_eq!(routed[1][0]["pairedItem"]["item"], 1);
+}
+
+/// IF 分流后再追加合流：下游引用 `$('Start').item` 必须逐行追溯，
+/// 每行记的是它自己那条输入，而不是共享祖先的第 0 行。
+fn split_append_flow(after: Value) -> Value {
+    p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Route","type":"n8n-nodes-base.if","position":[260,100],
+             "parameters":{"conditions":number_rule("={{ $json.v }}","equals",1.)}},
+            {"name":"Left","type":"n8n-nodes-base.noOp","position":[520,100]},
+            {"name":"Right","type":"n8n-nodes-base.noOp","position":[780,100]},
+            {"name":"Merge","type":"n8n-nodes-base.merge","position":[1040,100],"parameters":{"mode":"append"}},
+            {"name":"After","type":"n8n-nodes-base.set","position":[1300,100],"parameters":after}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"Route","type":"main","index":0}]]},
+            "Route":{"main":[[{"node":"Left","type":"main","index":0}],[{"node":"Right","type":"main","index":0}]]},
+            "Left":{"main":[[{"node":"Merge","type":"main","index":0}]]},
+            "Right":{"main":[[{"node":"Merge","type":"main","index":1}]]},
+            "Merge":{"main":[[{"node":"After","type":"main","index":0}]]}
+        }),
+    )
+}
+
+fn start_id_set() -> Value {
+    json!({
+        "assignments":{"assignments":[{"id":"q","name":"seen","type":"string","value":"={{ $('Start').item.json.id }}"}]},
+        "includeOtherFields":true
+    })
+}
+
+#[tokio::test]
+async fn merge_append_pairs_every_row_with_its_own_input_row() {
+    let flow = split_append_flow(start_id_set());
+    let result = run(
+        &flow,
+        "Start",
+        &[json!({"v":1,"id":"A"}), json!({"v":2,"id":"B"})],
+        &HashMap::new(),
+        "1",
+    )
+    .await;
+    assert!(result.get("error").is_none(), "{}", result["error"]);
+
+    // 两行分别来自 input 0 / input 1 的第 0 行
+    let merged = result["runData"]["Merge"][0]["data"]["main"][0]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0]["pairedItem"], json!({"item":0,"input":0}));
+    assert_eq!(merged[1]["pairedItem"], json!({"item":0,"input":1}));
+
+    let after = result["runData"]["After"][0]["data"]["main"][0]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(after[0]["json"]["seen"], "A");
+    assert_eq!(after[1]["json"]["seen"], "B");
+}
+
+#[tokio::test]
+async fn empty_branch_still_reaches_the_join_through_intermediate_nodes() {
+    let flow = split_append_flow(start_id_set());
+    let result = run(
+        &flow,
+        "Start",
+        &[json!({"v":1,"id":"A"})],
+        &HashMap::new(),
+        "1",
+    )
+    .await;
+    assert!(result.get("error").is_none(), "{}", result["error"]);
+
+    // Right 没有数据，但它的空结果必须传到 Merge，否则 Merge/After 会被静默跳过。
+    for node in ["Left", "Merge", "After"] {
+        assert!(result["runData"].get(node).is_some(), "{node} 没有执行");
+    }
+    assert!(
+        result["runData"].get("Right").is_none(),
+        "空分支不该产生 run"
+    );
+    let merged = result["runData"]["Merge"][0]["data"]["main"][0]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0]["json"]["id"], "A");
+}
+
+#[tokio::test]
+async fn merge_position_rows_trace_both_inputs() {
+    let flow = p0_flow(
+        json!([
+            {"name":"Start","type":"n8n-nodes-base.manualTrigger"},
+            {"name":"Left","type":"n8n-nodes-base.noOp","position":[200,0]},
+            {"name":"Right","type":"n8n-nodes-base.noOp","position":[200,200]},
+            {"name":"Merge","type":"n8n-nodes-base.merge","parameters":{
+                "mode":"combine","combinationMode":"mergeByPosition"}},
+            {"name":"After","type":"n8n-nodes-base.set","parameters":{
+                "assignments":{"assignments":[{"id":"q","name":"seen","type":"string",
+                    "value":"={{ $('Left').item.json.id + '-' + $('Right').item.json.id }}"}]},
+                "includeOtherFields":true}}
+        ]),
+        json!({
+            "Start":{"main":[[{"node":"Left","type":"main","index":0},{"node":"Right","type":"main","index":0}]]},
+            "Left":{"main":[[{"node":"Merge","type":"main","index":0}]]},
+            "Right":{"main":[[{"node":"Merge","type":"main","index":1}]]},
+            "Merge":{"main":[[{"node":"After","type":"main","index":0}]]}
+        }),
+    );
+    let items = [json!({"id":"A","a":1}), json!({"id":"B","a":2})];
+    let result = run(&flow, "Start", &items, &HashMap::new(), "1").await;
+    assert!(result.get("error").is_none(), "{}", result["error"]);
+    let rows = result["runData"]["After"][0]["data"]["main"][0]
+        .as_array()
+        .unwrap()
+        .clone();
+    // 合并行同时来自两侧：两条来源都在，两侧都能各自回查
+    assert_eq!(rows[0]["json"]["seen"], "A-A");
+    assert_eq!(rows[1]["json"]["seen"], "B-B");
+    let merged = result["runData"]["Merge"][0]["data"]["main"][0]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        merged[0]["pairedItem"],
+        json!([{"item":0,"input":0},{"item":0,"input":1}])
+    );
+    assert_eq!(
+        merged[1]["pairedItem"],
+        json!([{"item":1,"input":0},{"item":1,"input":1}])
+    );
 }
 
 #[tokio::test]

@@ -67,13 +67,23 @@ enum Registration<'a> {
 
 fn registrations(flow: &Value, now: DateTime<Utc>) -> Result<Vec<Registration<'_>>> {
     let mut result = vec![];
-    for node in flow["nodes"].as_array().unwrap() {
+    // 这里刻意不用 unwrap：批量导入会把用户上传的任意 JSON 直接送进来，
+    // 一个缺 name/type 的节点不该把整个请求打成 500。
+    let nodes = flow["nodes"]
+        .as_array()
+        .ok_or_else(|| anyhow!("nodes must be an array"))?;
+    for node in nodes {
         if node["disabled"] == true {
             continue;
         }
-        let name = node["name"].as_str().unwrap();
+        let name = node["name"]
+            .as_str()
+            .ok_or_else(|| anyhow!("every node needs a string name"))?;
         let p = &node["parameters"];
-        match node["type"].as_str().unwrap() {
+        match node["type"]
+            .as_str()
+            .ok_or_else(|| anyhow!("node {name} has no type"))?
+        {
             WEBHOOK => {
                 let path = p["path"].as_str().unwrap_or("").trim_matches('/');
                 ensure!(
@@ -184,9 +194,15 @@ pub async fn replace(tx: &Transaction<'_>, id: &str, doc: Option<&Value>) -> Res
 }
 
 pub fn start_node<'a>(doc: &'a Value, requested: Option<&str>) -> Result<&'a str> {
-    let nodes = doc["nodes"].as_array().unwrap();
+    let nodes = doc["nodes"]
+        .as_array()
+        .ok_or_else(|| anyhow!("nodes must be an array"))?;
     let mut targets = std::collections::HashSet::new();
-    for ports in doc["connections"].as_object().unwrap().values() {
+    for ports in doc["connections"]
+        .as_object()
+        .ok_or_else(|| anyhow!("connections must be an object"))?
+        .values()
+    {
         for e in ports["main"]
             .as_array()
             .into_iter()
@@ -194,12 +210,17 @@ pub fn start_node<'a>(doc: &'a Value, requested: Option<&str>) -> Result<&'a str
             .filter_map(Value::as_array)
             .flatten()
         {
-            targets.insert(e["node"].as_str().unwrap());
+            if let Some(target) = e["node"].as_str() {
+                targets.insert(target);
+            }
         }
     }
-    let mut roots = nodes
-        .iter()
-        .filter(|n| n["disabled"] != true && !targets.contains(n["name"].as_str().unwrap()));
+    let mut roots = nodes.iter().filter(|n| {
+        n["disabled"] != true
+            && n["name"]
+                .as_str()
+                .is_none_or(|name| !targets.contains(name))
+    });
     let selected = match requested {
         Some(name) => roots.find(|n| n["name"] == name),
         None => roots

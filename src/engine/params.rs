@@ -130,6 +130,27 @@ impl Parameters {
         input: &[&Value],
         empty_as_null: bool,
     ) -> Result<Vec<Vec<Value>>, String> {
+        self.bind_with(ctx, input, empty_as_null, false)
+    }
+
+    /// SQL 参数位置：缺失字段绑定成 `null` 而不是报错。n8n 把 `undefined` 交给
+    /// 驱动、驱动发 NULL，`alwaysOutputData` 补出来的空 item 就是这么用的。
+    pub fn bind_lenient(
+        &self,
+        ctx: &Context<'_>,
+        input: &[&Value],
+        empty_as_null: bool,
+    ) -> Result<Vec<Vec<Value>>, String> {
+        self.bind_with(ctx, input, empty_as_null, true)
+    }
+
+    fn bind_with(
+        &self,
+        ctx: &Context<'_>,
+        input: &[&Value],
+        empty_as_null: bool,
+        lenient: bool,
+    ) -> Result<Vec<Vec<Value>>, String> {
         if input.len().saturating_mul(self.0.len()) > MAX_BATCH_VALUES {
             return Err("more than 100000 parameter values in a batch".into());
         }
@@ -143,9 +164,11 @@ impl Parameters {
             for parameter in &self.0 {
                 let value: Cow<'_, Value> = match parameter {
                     Parameter::Literal(value) => Cow::Borrowed(value),
-                    Parameter::Expression(expression) => {
-                        Cow::Owned(expression.eval(ctx, input, index)?)
-                    }
+                    Parameter::Expression(expression) => Cow::Owned(if lenient {
+                        expression.eval_lenient(ctx, input, index)?
+                    } else {
+                        expression.eval(ctx, input, index)?
+                    }),
                     Parameter::Template(parts) => {
                         let mut rendered = String::new();
 

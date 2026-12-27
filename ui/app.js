@@ -342,9 +342,46 @@ function fit() {
   }
   transform();
 }
+// 端口数量来自后端目录里的 ports 规则（switch 的输出、merge 的输入都是动态的），
+// 编辑、连线、导入校验都用同一套计算，避免"后端能建、画布打不开"。
+function paramAt(node, path) {
+  return path.split('.').reduce((value,key) => value==null ? undefined : value[key], node.parameters ?? {});
+}
+function portCount(node, direction) {
+  const spec = nodes[kind(node)];
+  const rule = (spec.ports ?? {})[direction];
+  if (!rule) return direction === 'outputs' ? (spec.outputs ?? ['main']).length : 1;
+  // 没写参数时按节点默认值判断（比如 merge 不写 mode 就是 append），
+  // 否则画布和后端算出的端口数会不一致。
+  const withDefaults = {parameters: spec.defaults ?? {}};
+  const val = key => {
+    const v = paramAt(node, key);
+    return v === undefined ? paramAt(withDefaults, key) : v;
+  };
+  if (rule.when && Object.entries(rule.when).some(([key,value]) => val(key) !== value))
+    return rule.otherwise ?? 1;
+  const raw = val(rule.count);
+  const seen = Array.isArray(raw) ? raw.length : Number(raw);
+  let count = Number.isFinite(seen) ? seen : (rule.default ?? 1);
+  count = Math.min(rule.max ?? count, Math.max(rule.min ?? 1, count));
+  if (rule.extraWhen && Object.entries(rule.extraWhen).every(([key,value]) => val(key) === value))
+    count += 1;
+  return count;
+}
 function outputLabels(node) {
-  const labels=nodes[kind(node)].outputs;
+  const spec = nodes[kind(node)];
+  const base = spec.outputs ?? ['main'];
+  const rules = spec.ports?.outputs?.count === 'rules.values'
+    ? (paramAt(node,'rules.values') ?? []) : null;
+  const labels = Array.from({length:portCount(node,'outputs')}, (_,port) => {
+    const rule = rules?.[port];
+    if (rule?.renameOutput && typeof rule.outputKey === 'string' && rule.outputKey) return rule.outputKey;
+    return base[Math.min(port, base.length-1)] ?? ('#'+(port+1));
+  });
   return node.onError==='continueErrorOutput'?[...labels,'error']:labels;
+}
+function inputLabels(node) {
+  return Array.from({length:portCount(node,'inputs')}, (_,port) => '输入 '+(port+1));
 }
 function renderGraph() {
   $('#cards').innerHTML = wf.nodes.map((node,i) => {
@@ -354,7 +391,9 @@ function renderGraph() {
       ${logo(type)}
       <div class="grow"><strong class="clip" title="${esc(node.name)}">${esc(node.name)}</strong>
         <small class="clip">${node.disabled ? '已禁用' : esc(nodes[type].caption)}</small></div>
-      ${nodes[type].trigger ? '' : '<button class="pin in" title="接收上游数据" aria-label="输入端口"></button>'}
+      ${nodes[type].trigger ? '' : inputLabels(node).map((label,port,ports)=>`
+        <button class="pin in" style="top:${portY(port,ports.length)}px" data-in-port="${port}" title="${esc(label)} · 接收上游数据" aria-label="${esc(label)}">${
+          ports.length>1?`<span>${port+1}</span>`:''}</button>`).join('')}
       ${outputLabels(node).map((label,port,ports)=>`
         <button class="pin out" style="top:${portY(port,ports.length)}px" data-port="${port}" title="${esc(label)} · 连接下游" aria-label="输出 ${esc(label)}">
           ${ports.length>1?`<span>${esc(label)}</span>`:''}</button>`).join('')}
@@ -389,7 +428,7 @@ function drawEdges() {
       const j = byName.get(e.node);
       if (j == null) return '';
       const pos = graph[j].position;
-      const end = [pos[0],pos[1]+43];
+      const end = [pos[0],pos[1]+portY(Number(e.index ?? 0), portCount(graph[j],'inputs'))];
       const d = curve(start,end);
       const dx = end[0]-start[0];
       const angle = Math.atan2(end[1]-start[1],dx-Math.max(42,dx/2))*180/Math.PI;
@@ -411,11 +450,37 @@ function point(e) {
   const rect = $('#view').getBoundingClientRect();
   return [(e.clientX-rect.left-pan[0])/zoom,(e.clientY-rect.top-pan[1])/zoom];
 }
-function connect(from, to, port=linking?.port ?? 0) {
+function usedInputs(target) {
+  const used = new Set();
+  for (const ports of Object.values(wf.connections))
+    for (const list of ports?.main ?? [])
+      for (const edge of list ?? [])
+        if (edge?.node === target) used.add(Number(edge.index ?? 0));
+  return used;
+}
+// 默认接到第一个空着的输入端口：merge 有 2..10 个输入，不能一律接 0。
+function freeInputPort(node) {
+  const used = usedInputs(node.name);
+  for (let port = 0; port < portCount(node,'inputs'); port++) if (!used.has(port)) return port;
+  return 0;
+}
+// 松手时如果在某个输入端口上，就连到那个端口；否则由 connect 选第一个空位。
+function inputPortAt(hit) {
+  const pin = hit?.closest?.('.pin.in');
+  if (!pin) return undefined;
+  const port = Number(pin.dataset.inPort);
+  return Number.isInteger(port) ? port : undefined;
+}
+function connect(from, to, port=linking?.port ?? 0, inPort) {
   const name = wf.nodes[from].name;
   const target = wf.nodes[to].name;
   if (from === to || nodes[kind(wf.nodes[to])].trigger) return toast('请选择其他数据节点。',true);
-  if ((outputs(name)[port]||[]).some(e=> e.node === target)) return;
+  const inputs = portCount(wf.nodes[to],'inputs');
+  const input = Number.isInteger(inPort) ? inPort : freeInputPort(wf.nodes[to]);
+  if (input < 0 || input >= inputs) return toast('目标节点没有这个输入端口。',true);
+  const list = outputs(name)[port] || [];
+  // 同一目标可以接不同输入端口，同一端口不重复连。
+  if (list.some(e => e.node === target && Number(e.index ?? 0) === input)) return;
   const visited = new Set();
   function reachesSource(n) {
     if (visited.has(n)) return false;
@@ -423,7 +488,7 @@ function connect(from, to, port=linking?.port ?? 0) {
     return n === name || edges(n).some(e=> reachesSource(e.node));
   }
   if (reachesSource(target)) return toast('无法添加形成循环的连接。',true);
-  setEdges(name,[...(outputs(name)[port]||[]),link(target)],port);
+  setEdges(name,[...list,{...link(target), index:input}],port);
   markDirty();
 }
 function select(index) {
@@ -438,7 +503,7 @@ function pointerDown(e) {
   const card = e.target.closest('.node');
   const i = card ? Number(card.dataset.index) : -1;
   if (linking) {
-    if (card) connect(linking.from,i);
+    if (card) connect(linking.from,i,linking.port,inputPortAt(e.target));
     linking = null;
     drawEdges();
     return;
@@ -448,7 +513,7 @@ function pointerDown(e) {
     drawEdges();
     return;
   }
-  if (e.target.matches('.pin.in')) return toast('请先选择上游节点的输出端口。');
+  if (e.target.closest('.pin.in')) return toast('请先选择上游节点的输出端口。');
   drag = {i, card, x:e.clientX,y:e.clientY, original:i < 0 ? pan : wf.nodes[i].position};
 }
 document.addEventListener('pointermove', e => {
@@ -476,9 +541,10 @@ document.addEventListener('pointermove', e => {
 document.addEventListener('pointerup', e => {
   if (page !== 'editor' || !e.isPrimary) return;
   if (linking) {
-    const card = document.elementFromPoint(e.clientX,e.clientY)?.closest('.node');
+    const hit = document.elementFromPoint(e.clientX,e.clientY);
+    const card = hit?.closest('.node');
     if (card && Number(card.dataset.index) !== linking.from) {
-      connect(linking.from,Number(card.dataset.index));
+      connect(linking.from,Number(card.dataset.index),linking.port,inputPortAt(hit));
       linking = null;
       drawEdges();
     }
@@ -823,15 +889,23 @@ function normalize(doc) {
   });
   doc.settings ??= {};
   if (!object(doc.settings)) throw new Error('工作流设置必须是对象。');
+  const byName = new Map(doc.nodes.map(n=>[n.name,n]));
   for (const [source,ports] of Object.entries(doc.connections)) {
-    const sourceNode=doc.nodes.find(n=>n.name===source);
+    const sourceNode=byName.get(source);
     const count=sourceNode?outputLabels(sourceNode).length:0;
     if (!count || !object(ports) || !Array.isArray(ports.main ?? []) || (ports.main?.length??0)>count || Object.keys(ports).some(k=>k!=='main'))
       throw new Error('来源节点或输出端口无效。');
     for (const list of ports.main || []) {
       if (list==null) continue;
       if (!Array.isArray(list)) throw new Error('无效的连线列表。');
-      for (const edge of list) if (!seen.has(edge.node) || edge.type!=='main' || edge.index!==0) throw new Error('无效的目标节点或输入端口。');
+      for (const edge of list) {
+        const target = byName.get(edge?.node);
+        if (!target || edge.type !== 'main') throw new Error('无效的目标节点或输入端口。');
+        // merge 的输入端口可以到 1..9，其余节点只有一个输入 0。
+        const input = Number(edge.index ?? 0);
+        if (!Number.isInteger(input) || input < 0 || input >= portCount(target,'inputs'))
+          throw new Error('无效的目标节点或输入端口。');
+      }
     }
   }
   return doc;

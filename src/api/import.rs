@@ -43,12 +43,15 @@ pub(super) async fn preview(Json(input): Json<Value>) -> Json<Value> {
         remove_sticky_notes(&mut flow, &mut warnings);
         sanitize_credentials(&mut flow, &mut warnings);
 
-        if let Err(error) = crate::engine::validate(&flow) {
-            errors.push(format!("执行图校验失败：{error}"));
-        }
-
-        if let Err(error) = crate::triggers::validate(&flow) {
-            errors.push(format!("触发器校验失败：{error}"));
+        // 图不合法时继续校验触发器没有意义：注册表解析假设节点已经有 name/type，
+        // 过去这条路径上的 unwrap 会把整个批量请求打成 500。先图、后触发器。
+        match crate::engine::validate(&flow) {
+            Ok(()) => {
+                if let Err(error) = crate::triggers::validate(&flow) {
+                    errors.push(format!("触发器校验失败：{error}"));
+                }
+            }
+            Err(error) => errors.push(format!("执行图校验失败：{error}")),
         }
 
         // Validation used temporary references only. Never return a usable
@@ -859,5 +862,41 @@ mod tests {
         let response = preview(Json(input)).await.0;
         assert_eq!(response["data"].as_array().unwrap().len(), 1);
         assert!(response["data"][0]["workflow"].is_object());
+    }
+
+    /// 同一批里有一个坏文档（节点缺 name）时，要给出逐条错误，而不是整批 panic。
+    #[tokio::test]
+    async fn preview_reports_nodes_without_a_name_instead_of_panicking() {
+        let input = json!({
+            "data": [
+                {
+                    "name": "good",
+                    "nodes": [{
+                        "name": "Set",
+                        "type": SET_TYPE,
+                        "parameters": {"assignments": {"assignments": [
+                            {"name": "a", "value": "1", "type": "string"}
+                        ]}}
+                    }],
+                    "connections": {}
+                },
+                {
+                    "name": "bad",
+                    "nodes": [{"type": SET_TYPE, "parameters": {}}],
+                    "connections": {}
+                }
+            ]
+        });
+
+        let response = preview(Json(input)).await.0;
+        let items = response["data"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0]["errors"].as_array().unwrap().is_empty());
+        let errors = items[1]["errors"].as_array().unwrap();
+        assert!(!errors.is_empty());
+        assert!(
+            errors.iter().any(|e| e.as_str().unwrap().contains("name")),
+            "{errors:?}"
+        );
     }
 }

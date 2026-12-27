@@ -19,6 +19,8 @@ pub(super) fn switch_spec() -> NodeSpec {
             json!({
                 "title":"多路分支","caption":"Switch","desc":"按规则把数据项路由到多个输出端口","version":3.4,"group":"flow",
                 "defaults":{"mode":"rules","rules":{"values":[{"conditions":{"options":{"caseSensitive":true,"typeValidation":"strict","version":2},"conditions":[{"id":"$uuid","leftValue":"={{ $json.value }}","operator":{"type":"number","operation":"gt"},"rightValue":0}],"combinator":"and"},"renameOutput":false,"outputKey":"big"}]},"options":{}},
+                // 画布照这个规则算输出端口数，和 switch_outputs 保持一致。
+                "ports":{"outputs":{"count":"rules.values","min":1,"max":16,"default":1,"extraWhen":{"options.fallbackOutput":"extra"}}},
                 "properties":[
                     {"name":"mode","label":"路由方式","type":"select","options":[["rules","按规则"],["expression","按表达式"]]},
                     {"name":"rules.values","label":"路由规则","type":"switchRules","required":true,"show":{"mode":"rules"}},
@@ -110,6 +112,10 @@ pub(super) fn merge_spec() -> NodeSpec {
             json!({
                 "title":"合并","caption":"Merge","desc":"汇聚多个分支的数据","version":3.2,"group":"flow",
                 "defaults":{"mode":"append","numberInputs":2,"options":{}},
+                // 端口是动态的：画布照这个规则算输入端口，和 merge_inputs 保持一致。
+                // 只有 append 用 numberInputs，其余组合方式固定两个输入。
+                "ports":{"inputs":{"count":"numberInputs","min":2,"max":10,"default":2,
+                    "when":{"mode":"append"},"otherwise":2}},
                 "properties":[
                     {"name":"mode","label":"合并方式","type":"select","options":[["append","追加"],["combine","组合"],["chooseBranch","选一条分支"]]},
                     {"name":"combinationMode","label":"组合方式","type":"select","show":{"mode":"combine"},"options":[["mergeByFields","按字段"],["mergeByPosition","按位置"],["multiplex","笛卡尔组合"]]},
@@ -319,21 +325,44 @@ fn build_merge(raw: &Value) -> Compiled<'_> {
     }))
 }
 
+/// One item as it arrived on a concrete input port, with its index **inside that
+/// port**. n8n stamps every input item with `pairedItem: {item, input}` before a
+/// node runs, so a joining node must rebuild pairing from `(port, index-in-port)`.
+/// Copying the upstream row's `pairedItem` instead is what made every merged row
+/// resolve back to row 0 of the shared ancestor.
+struct PortItem {
+    idx: usize,
+    json: Value,
+}
+
+fn stamp(port: usize, idx: usize) -> Value {
+    json!({"item": idx, "input": port})
+}
+
+/// One source stays an object, several sources become an array — the shape n8n
+/// allows for `IPairedItemData | IPairedItemData[]`.
+fn row(json: Value, paired: Vec<Value>) -> Value {
+    let paired_item = match paired.len() {
+        1 => paired
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| json!({"item":0})),
+        _ => Value::Array(paired),
+    };
+    json!({"json":json,"pairedItem":paired_item})
+}
+
 impl Merge {
-    fn port_items(&self, input: &[&Value], port: usize) -> Vec<(Value, Option<Value>)> {
+    fn port_items(&self, input: &[&Value], port: usize) -> Vec<PortItem> {
         input
             .iter()
             .filter(|v| v.get("inputPort").and_then(Value::as_u64) == Some(port as u64))
-            .map(|v| (v["json"].clone(), v.get("pairedItem").cloned()))
+            .enumerate()
+            .map(|(idx, v)| PortItem {
+                idx,
+                json: v["json"].clone(),
+            })
             .collect()
-    }
-
-    fn wrap(&self, json: Value, first: Option<&Value>, second: Option<&Value>) -> Value {
-        let paired_item = match first.or(second) {
-            Some(p) if p.is_object() => p.clone(),
-            _ => json!({"item":0}),
-        };
-        json!({"json":json,"pairedItem":paired_item})
     }
 
     fn combine(&self, a: &Value, b: &Value) -> Value {
@@ -347,8 +376,8 @@ impl Merge {
         join: Join,
         from: From,
         all_matches: bool,
-        one: &[(Value, Option<Value>)],
-        two: &[(Value, Option<Value>)],
+        one: &[PortItem],
+        two: &[PortItem],
     ) -> Vec<Value> {
         if one.is_empty() || two.is_empty() {
             // n8n 的早退：要的那一侧整条为空时没有输出；其余把有数据那侧原样吐出
@@ -369,22 +398,22 @@ impl Merge {
             }
             return one
                 .iter()
-                .map(|(json, p)| self.wrap(json.clone(), p.as_ref(), None))
+                .map(|p| row(p.json.clone(), vec![stamp(0, p.idx)]))
                 .chain(
                     two.iter()
-                        .map(|(json, p)| self.wrap(json.clone(), p.as_ref(), None)),
+                        .map(|p| row(p.json.clone(), vec![stamp(1, p.idx)])),
                 )
                 .collect();
         }
         let left: Vec<&str> = pairs.iter().map(|(a, _)| a.as_str()).collect();
         let right: Vec<&str> = pairs.iter().map(|(_, b)| b.as_str()).collect();
-        let keys = |items: &[(Value, Option<Value>)], fields: &[&str]| -> Vec<Option<String>> {
+        let keys = |items: &[PortItem], fields: &[&str]| -> Vec<Option<String>> {
             items
                 .iter()
-                .map(|(json, _)| {
+                .map(|item| {
                     let mut parts = Vec::with_capacity(fields.len());
                     for field in fields {
-                        match get_path(json, field) {
+                        match get_path(&item.json, field) {
                             Some(v) => parts.push(v.to_string()),
                             // n8n：匹配字段缺失的那条直接算“不匹配”
                             None => return None,
@@ -427,24 +456,29 @@ impl Merge {
         let unmatched2: Vec<usize> = (0..two.len()).filter(|i| !used2[*i]).collect();
 
         let mut out: Vec<Value> = Vec::new();
+        // 合并出来的行同时来自两侧：n8n 按 resolveClash 的偏向决定先后，
+        // 两条来源都记进 `pairedItem`，下游两个上游都能各自回查。
+        let merged_pair = |one: &PortItem, two: &PortItem| -> Vec<Value> {
+            if self.prefer_input1 {
+                vec![stamp(1, two.idx), stamp(0, one.idx)]
+            } else {
+                vec![stamp(0, one.idx), stamp(1, two.idx)]
+            }
+        };
         let matched_rows = |out: &mut Vec<Value>| {
             for (i1, hits) in &matched {
                 for i2 in hits {
+                    let one = &one[*i1];
+                    let two = &two[*i2];
                     match from {
-                        From::Both => {
-                            let merged = self.combine(&one[*i1].0, &two[*i2].0);
-                            out.push(self.wrap(merged, one[*i1].1.as_ref(), two[*i2].1.as_ref()));
-                        }
-                        From::Input1 => out.push(self.wrap(
-                            one[*i1].0.clone(),
-                            one[*i1].1.as_ref(),
-                            two[*i2].1.as_ref(),
+                        From::Both => out.push(row(
+                            self.combine(&one.json, &two.json),
+                            merged_pair(one, two),
                         )),
-                        From::Input2 => out.push(self.wrap(
-                            two[*i2].0.clone(),
-                            one[*i1].1.as_ref(),
-                            two[*i2].1.as_ref(),
-                        )),
+                        // n8n 这两支返回的是 `match.entry` / `matches.matched2` 原对象，
+                        // 只带自己那一侧的配对。
+                        From::Input1 => out.push(row(one.json.clone(), vec![stamp(0, one.idx)])),
+                        From::Input2 => out.push(row(two.json.clone(), vec![stamp(1, two.idx)])),
                     }
                 }
             }
@@ -454,50 +488,50 @@ impl Merge {
             Join::KeepEverything => {
                 matched_rows(&mut out);
                 for i in &unmatched1 {
-                    out.push(self.wrap(one[*i].0.clone(), one[*i].1.as_ref(), None));
+                    out.push(row(one[*i].json.clone(), vec![stamp(0, one[*i].idx)]));
                 }
                 for i in &unmatched2 {
-                    out.push(self.wrap(two[*i].0.clone(), two[*i].1.as_ref(), None));
+                    out.push(row(two[*i].json.clone(), vec![stamp(1, two[*i].idx)]));
                 }
             }
             Join::KeepNonMatches => match from {
                 From::Input1 => {
                     for i in &unmatched1 {
-                        out.push(self.wrap(one[*i].0.clone(), one[*i].1.as_ref(), None));
+                        out.push(row(one[*i].json.clone(), vec![stamp(0, one[*i].idx)]));
                     }
                 }
                 From::Input2 => {
                     for i in &unmatched2 {
-                        out.push(self.wrap(two[*i].0.clone(), two[*i].1.as_ref(), None));
+                        out.push(row(two[*i].json.clone(), vec![stamp(1, two[*i].idx)]));
                     }
                 }
                 From::Both => {
                     for i in &unmatched1 {
-                        let mut json = one[*i].0.clone();
+                        let mut json = one[*i].json.clone();
                         if let Value::Object(map) = &mut json {
                             map.insert("_source".into(), json!("input1"));
                         }
-                        out.push(self.wrap(json, one[*i].1.as_ref(), None));
+                        out.push(row(json, vec![stamp(0, one[*i].idx)]));
                     }
                     for i in &unmatched2 {
-                        let mut json = two[*i].0.clone();
+                        let mut json = two[*i].json.clone();
                         if let Value::Object(map) = &mut json {
                             map.insert("_source".into(), json!("input2"));
                         }
-                        out.push(self.wrap(json, two[*i].1.as_ref(), None));
+                        out.push(row(json, vec![stamp(1, two[*i].idx)]));
                     }
                 }
             },
             Join::Enrich1 => {
                 matched_rows(&mut out);
                 for i in &unmatched1 {
-                    out.push(self.wrap(one[*i].0.clone(), one[*i].1.as_ref(), None));
+                    out.push(row(one[*i].json.clone(), vec![stamp(0, one[*i].idx)]));
                 }
             }
             Join::Enrich2 => {
                 matched_rows(&mut out);
                 for i in &unmatched2 {
-                    out.push(self.wrap(two[*i].0.clone(), two[*i].1.as_ref(), None));
+                    out.push(row(two[*i].json.clone(), vec![stamp(1, two[*i].idx)]));
                 }
             }
         }
@@ -558,31 +592,35 @@ impl Node for Merge {
         input: &'a [&Value],
     ) -> BoxFuture<'a, Result<Outputs, String>> {
         Box::pin(async move {
-            let ports: Vec<Vec<(Value, Option<Value>)>> = (0..self.ports.max(2))
+            let ports: Vec<Vec<PortItem>> = (0..self.ports.max(2))
                 .map(|p| self.port_items(input, p))
                 .collect();
             let out = match &self.plan {
                 Plan::Append => ports
                     .iter()
-                    .flatten()
-                    .map(|(json, paired)| self.wrap(json.clone(), paired.as_ref(), None))
+                    .enumerate()
+                    .flat_map(|(port, items)| {
+                        items
+                            .iter()
+                            .map(move |p| row(p.json.clone(), vec![stamp(port, p.idx)]))
+                    })
                     .collect::<Vec<_>>(),
                 Plan::Choose(which) => match which {
                     Choose::Input1 => ports[0]
                         .iter()
-                        .map(|(json, paired)| self.wrap(json.clone(), paired.as_ref(), None))
+                        .map(|p| row(p.json.clone(), vec![stamp(0, p.idx)]))
                         .collect(),
                     Choose::Input2 => ports[1]
                         .iter()
-                        .map(|(json, paired)| self.wrap(json.clone(), paired.as_ref(), None))
+                        .map(|p| row(p.json.clone(), vec![stamp(1, p.idx)]))
                         .collect(),
                     // n8n 在这里输出一条空 item，但把两侧所有 item 的 pairedItem 全部挂上，
                     // `$('上游节点').item` 才能继续解析；我们额外带上 `input` 端口号。
                     Choose::Empty => {
                         let mut paired_items = Vec::new();
                         for (port, items) in ports.iter().enumerate().take(2) {
-                            for i in 0..items.len() {
-                                paired_items.push(json!({"item":i,"input":port}));
+                            for item in items {
+                                paired_items.push(stamp(port, item.idx));
                             }
                         }
                         if paired_items.is_empty() {
@@ -596,8 +634,11 @@ impl Node for Merge {
                     if one.is_empty() || two.is_empty() {
                         // n8n：一侧完全没有数据时，把有数据的那侧原样返回。
                         one.iter()
-                            .chain(two.iter())
-                            .map(|(json, paired)| self.wrap(json.clone(), paired.as_ref(), None))
+                            .map(|p| row(p.json.clone(), vec![stamp(0, p.idx)]))
+                            .chain(
+                                two.iter()
+                                    .map(|p| row(p.json.clone(), vec![stamp(1, p.idx)])),
+                            )
                             .collect()
                     } else {
                         let count = if *include_unpaired {
@@ -607,16 +648,22 @@ impl Node for Merge {
                         };
                         let mut rows = Vec::with_capacity(count);
                         for i in 0..count {
+                            let paired = |a: &PortItem, b: &PortItem| -> Vec<Value> {
+                                if self.prefer_input1 {
+                                    vec![stamp(1, b.idx), stamp(0, a.idx)]
+                                } else {
+                                    vec![stamp(0, a.idx), stamp(1, b.idx)]
+                                }
+                            };
                             match (one.get(i), two.get(i)) {
-                                (Some((a, pa)), Some((b, pb))) => {
-                                    let merged = self.combine(a, b);
-                                    rows.push(self.wrap(merged, pa.as_ref(), pb.as_ref()));
+                                (Some(a), Some(b)) => {
+                                    rows.push(row(self.combine(&a.json, &b.json), paired(a, b)));
                                 }
-                                (Some((a, pa)), None) => {
-                                    rows.push(self.wrap(a.clone(), pa.as_ref(), None));
+                                (Some(a), None) => {
+                                    rows.push(row(a.json.clone(), vec![stamp(0, a.idx)]));
                                 }
-                                (None, Some((b, pb))) => {
-                                    rows.push(self.wrap(b.clone(), pb.as_ref(), None));
+                                (None, Some(b)) => {
+                                    rows.push(row(b.json.clone(), vec![stamp(1, b.idx)]));
                                 }
                                 (None, None) => {}
                             }
@@ -627,21 +674,21 @@ impl Node for Merge {
                 Plan::Multiplex => {
                     // n8n 在 preferInput1 时把两个输入整体换位，再套「外层输入 1、内层输入 2」
                     // 的双重循环，所以输出顺序也跟着换——这里照抄，别自作聪明保持原顺序。
-                    let (outer, inner) = if self.prefer_input1 {
-                        (&ports[1], &ports[0])
-                    } else {
-                        (&ports[0], &ports[1])
-                    };
+                    let (outer_port, inner_port) = if self.prefer_input1 { (1, 0) } else { (0, 1) };
+                    let (outer, inner) = (&ports[outer_port], &ports[inner_port]);
                     let mut rows = Vec::new();
                     // 换位后 outer 是输入 2、inner 是输入 1，所以合并时参数顺序也要换回来
-                    for (a, pa) in outer {
-                        for (b, pb) in inner {
+                    for a in outer {
+                        for b in inner {
                             let merged = if self.prefer_input1 {
-                                self.combine(b, a)
+                                self.combine(&b.json, &a.json)
                             } else {
-                                self.combine(a, b)
+                                self.combine(&a.json, &b.json)
                             };
-                            rows.push(self.wrap(merged, pa.as_ref(), pb.as_ref()));
+                            rows.push(row(
+                                merged,
+                                vec![stamp(outer_port, a.idx), stamp(inner_port, b.idx)],
+                            ));
                             if rows.len() > 100_000 {
                                 return Err("merge multiplex exceeds 100000 items".into());
                             }

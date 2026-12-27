@@ -58,7 +58,7 @@ multi-run-first  success  [('A','A')]                                   # 0.8.1:
 
 **改法**：连线身份改成 `(源, 输出端口, 目标, 输入端口)`，只有四元组完全一致才报 `duplicate connection: {source} -> {target} input {n}`。
 
-**复验**：`two-pins success [('A','A'),('B','B'),('A','A'),('B','B')]`；Chromium 里用评审自己的 `tests/two-pins.mjs` 跑：拖出第二条线 → 6 条边 → 保存 → `saved targets [ 0, 1 ]`（0.8.1 保存报错、重开只剩 `[0]`）。截图见 `evidence/two-pins-082.png`。
+**复验**：`two-pins success [('A','A'),('B','B'),('A','A'),('B','B')]`；Chromium 里用评审自己的 `tests/two-pins.mjs` 跑：拖出第二条线 → 6 条边 → 保存 → `saved targets [ 0, 1 ]`（0.8.1 保存报错、重开只剩 `[0]`）。截图见 [`docs/evidence/two-pins-082.png`](evidence/two-pins-082.png)。
 
 顺带把这条场景**写进自家回归**：`tests/ports.mjs` 增加"同一个输出拖到同一个 Merge 的第 2 个输入端口 → 边数 6→7 → 保存 → 重开仍是 7 条 → `connections.Left.main[0]` 里 `Merge` 的 index 为 `[0,1]`"。
 
@@ -100,7 +100,7 @@ tests/editor.mjs      通过（节点目录 ≥22）
 tests/ports.mjs       通过（含"同一输出接两个输入端口"新断言）
 reviewer/two-pins.mjs 通过（saved targets [0, 1]）
 verify_pairing.py     0 of 10 failed
-check.py              17 个拓扑全部符合预期，aggregate-link 报歧义
+check.py              15 组探针全部符合预期（含 9 个合流拓扑），aggregate-link 报歧义
 ```
 
 ## 环境与复验命令
